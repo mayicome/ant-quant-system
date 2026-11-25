@@ -2100,20 +2100,6 @@ class StrategyGeneratorMainWindow(QMainWindow):
         self.pool_restore_btn.clicked.connect(self._on_pool_restore_order)
         self.pool_del_batch_btn = QPushButton("删除选中的股票")
         self.pool_del_batch_btn.clicked.connect(self._on_pool_delete_batch)
-        self.pool_del_ended_btn = QPushButton("删除已结束")
-        self.pool_del_ended_btn.setToolTip(
-            "删除窗口状态为「已结束」的股票（按当前运行交易日数与选股日计算），并自动保存。"
-        )
-        self.pool_del_ended_btn.clicked.connect(self._on_pool_delete_ended)
-        self.pool_check_touched_ma10_btn = QPushButton("检查已触达MA10")
-        self.pool_check_touched_ma10_btn.setToolTip(
-            "按本地日线扫描池内是否已跌破过 MA10（不等待 QMT）。\n"
-            "用于「买：跌MA10」和「买：马总逻辑1-涨停后跌破MA10/20各1/2」。\n"
-            "导入时只扫本次新增；整池复查请点此按钮。"
-        )
-        self.pool_check_touched_ma10_btn.clicked.connect(
-            self._on_check_already_touched_ma10
-        )
         self.pool_clear_all_btn = QPushButton("删除所有股票")
         self.pool_clear_all_btn.clicked.connect(self._on_pool_clear_all)
         self.pool_copy_btn = QPushButton("复制")
@@ -2137,8 +2123,6 @@ class StrategyGeneratorMainWindow(QMainWindow):
         pool_btn_row.addWidget(self.pool_sort_btn)
         pool_btn_row.addWidget(self.pool_restore_btn)
         pool_btn_row.addWidget(self.pool_del_batch_btn)
-        pool_btn_row.addWidget(self.pool_del_ended_btn)
-        pool_btn_row.addWidget(self.pool_check_touched_ma10_btn)
         pool_btn_row.addWidget(self.pool_clear_all_btn)
         pool_btn_row.addStretch()
         pool_tab_layout.addLayout(pool_btn_row)
@@ -4803,9 +4787,6 @@ class StrategyGeneratorMainWindow(QMainWindow):
         cfg.strategy_code = self.logic_code_edit.toPlainText().strip()
         save_strategy(cfg)
         self._load_strategies_into_list(reselect_id=sid)
-        cfg2 = self._find_strategy_by_id(sid)
-        if cfg2:
-            self._pool_original_order = list(cfg2.stock_codes)
         if not quiet:
             QMessageBox.information(self, "完成", "已保存全部修改。")
 
@@ -4989,7 +4970,6 @@ class StrategyGeneratorMainWindow(QMainWindow):
         cfg.stock_codes = self._get_pool_codes_from_list()
         self._prune_selection_date_map_for_pool(cfg, cfg.stock_codes)
         save_strategy(cfg)
-        self._pool_original_order = list(cfg.stock_codes)
         self._refresh_strategy_row_count_text(sid)
         self._dirty_sections.discard("pool")
         self._refresh_dirty_ui()
@@ -5323,7 +5303,6 @@ class StrategyGeneratorMainWindow(QMainWindow):
         self._prune_selection_date_map_for_pool(cfg, cfg.stock_codes)
         save_strategy(cfg)
         sid = getattr(cfg, "id", None) or self._get_selected_strategy_id()
-        self._pool_original_order = list(cfg.stock_codes)
         if sid:
             self._refresh_strategy_row_count_text(sid)
         self._dirty_sections.discard("pool")
@@ -5650,67 +5629,6 @@ class StrategyGeneratorMainWindow(QMainWindow):
             "已删除",
             f"已从股票池删除 {len(drop)} 只「选股日后已触达 MA10」的股票。",
         )
-
-    def _on_check_already_touched_ma10(self) -> None:
-        """手动复查：选股日之后是否已触达 MA10（跌MA10 / 马总逻辑1 池日常维护）。"""
-        sid = self._get_selected_strategy_id()
-        if not sid:
-            QMessageBox.information(self, "提示", "请先在左侧选择一个策略。")
-            return
-        cfg = self._find_strategy_by_id(sid)
-        if not cfg:
-            return
-        if not _strategy_wants_ma_touch_import_scan(cfg):
-            QMessageBox.information(
-                self,
-                "提示",
-                "当前策略不检查「选股日后已触达 MA10」。\n"
-                "该检查用于「买：跌MA10」和「买：马总逻辑1-涨停后跌破MA10/20各1/2」。",
-            )
-            return
-        # 以界面当前池为准（含未点保存的改动）
-        codes = list(self._get_pool_codes_from_list())
-        if not codes:
-            QMessageBox.information(self, "提示", "股票池为空。")
-            return
-        cfg.stock_codes = codes
-        sp = dict(getattr(cfg, "strategy_params", None) or {})
-        if not (sp.get("selection_date_by_code") or {}):
-            QMessageBox.warning(
-                self,
-                "缺少选股日",
-                "当前池没有 selection_date_by_code（选股日映射）。\n"
-                "请用带「选股日」列的文件导入后再检查。",
-            )
-            return
-        if getattr(self, "param_entry_window_spin", None) is not None:
-            entry_window = max(1, int(self.param_entry_window_spin.value()))
-        else:
-            entry_window = _entry_window_trading_days_from_params(sp)
-
-        err = None
-        touched_rows: List[Dict[str, str]] = []
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            touched_rows = _scan_pool_already_touched_ma10(
-                cfg, entry_window=entry_window, before_date=date.today()
-            )
-        except Exception as e:
-            err = e
-        finally:
-            QApplication.restoreOverrideCursor()
-
-        if err is not None:
-            QMessageBox.critical(self, "检查失败", str(err))
-            return
-        if not touched_rows:
-            QMessageBox.information(
-                self,
-                "检查结果",
-                "当前池中没有「选股日之后已触达 MA10」的股票。",
-            )
-            return
-        self._prompt_remove_already_touched_ma10(touched_rows)
 
     def _on_import_positions(self):
         """从 QMT 当前持仓导入到本策略股票池。
@@ -11758,66 +11676,6 @@ class StrategyGeneratorMainWindow(QMainWindow):
         self.pool_select_all_cb.setChecked(False)
         self.pool_select_all_cb.blockSignals(False)
         self._save_pool_codes_silent()
-
-    def _on_pool_delete_ended(self):
-        """删除窗口状态为「已结束」的股票并自动保存。"""
-        codes = self._get_pool_codes_from_list()
-        if not codes:
-            QMessageBox.information(self, "提示", "当前股票池已为空。")
-            return
-
-        sid = self._get_selected_strategy_id()
-        cfg = self._find_strategy_by_id(sid) if sid else None
-        sp = (cfg.strategy_params if cfg else None) or {}
-        sell_mode = self._current_strategy_is_sell_pool()
-        sel_map: Dict[str, str] = {}
-        hold_anchor_map: Dict[str, str] = {}
-        if sell_mode:
-            try:
-                from utils.position_entry_dates import load_all, load_last_buy_all
-
-                sel_map = dict(load_all(self._project_root()) or {})
-                hold_anchor_map = dict(load_last_buy_all(self._project_root()) or {})
-            except Exception:
-                sel_map = {}
-                hold_anchor_map = {}
-        else:
-            raw_map = sp.get("selection_date_by_code") or {}
-            if isinstance(raw_map, dict):
-                for k, v in raw_map.items():
-                    c6 = _normalize_code(k)
-                    if c6:
-                        sel_map[c6] = str(v or "").strip()[:10]
-        if getattr(self, "param_entry_window_spin", None) is not None:
-            entry_window = max(1, int(self.param_entry_window_spin.value()))
-        else:
-            entry_window = _entry_window_trading_days_from_params(sp)
-
-        keep: List[str] = []
-        removed: List[str] = []
-        for c6 in codes:
-            if sell_mode:
-                _sel, _prog, win = self._pool_hold_progress(
-                    c6, sel_map, entry_window, anchor_map=hold_anchor_map
-                )
-            else:
-                _sel, _prog, win = self._pool_entry_progress(c6, sel_map, entry_window)
-            if win == "已结束":
-                removed.append(c6)
-            else:
-                keep.append(c6)
-
-        if not removed:
-            QMessageBox.information(self, "删除已结束", "当前没有窗口为「已结束」的股票。")
-            return
-
-        self._fill_pool_list(keep, set_original=True, load_task_legs=False)
-        self._save_pool_codes_silent()
-        QMessageBox.information(
-            self,
-            "删除已结束",
-            f"已删除 {len(removed)} 只已结束股票，剩余 {len(keep)} 只，已自动保存。",
-        )
 
     def _on_pool_clear_all(self):
         """清空当前策略股票池中的所有股票"""

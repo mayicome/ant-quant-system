@@ -212,9 +212,11 @@ def _merge_stock_info_maps(
         before_p = len(old.get("plates") or [])
         new_concepts = _merge_tag_lists(old.get("concepts"), nrow.get("concepts"))
         new_plates = _merge_tag_lists(old.get("plates"), nrow.get("plates"))
-        new_name = str(old.get("name") or "").strip() or str(nrow.get("name") or "").strip()
-        new_industry = str(old.get("industry") or "").strip() or str(
-            nrow.get("industry") or ""
+        # 名称/行业以最新抓取为准：旧名优先会让摘帽/戴帽/改名永远不生效
+        # （F10 抓到新名但主库旧名非空时，旧名会一直挡住新名）
+        new_name = str(nrow.get("name") or "").strip() or str(old.get("name") or "").strip()
+        new_industry = str(nrow.get("industry") or "").strip() or str(
+            old.get("industry") or ""
         ).strip()
         changed = (
             new_concepts != list(old.get("concepts") or [])

@@ -609,13 +609,14 @@ def build_armed_tasks(task_manager) -> List[Dict[str, Any]]:
                 armed.append(normalize_armed_task(best_sell_row))
                 continue
             if rule_type == "best_buy":
+                _rp = rule.get("rise_percent")
                 best_buy_row = {
                     "task_id": f"{task_id}:{rule_id}",
                     "stock_code": stock_code,
                     "rule_type": "best_buy",
                     "strategy_name": str(task.get("strategy") or "弹性买入"),
                     "trigger_price": trigger,
-                    "rise_percent": float(rule.get("rise_percent") or 0.3),
+                    "rise_percent": float(_rp) if _rp is not None and _rp != "" else 0.3,
                     "rise_scale": rule.get("rise_scale"),
                     "max_rise_percent": rule.get("max_rise_percent"),
                     "confirm_ticks": rule.get("confirm_ticks"),

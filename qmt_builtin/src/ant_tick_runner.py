@@ -1612,7 +1612,7 @@ class ShadowTickRunner:
                 if triggered and lowest_price is not None and lowest_price > 0:
                     rule_like = {
                         "trigger_price": trig,
-                        "rise_percent": float(task.get("rise_percent") or 0.3),
+                        "rise_percent": (float(task.get("rise_percent")) if task.get("rise_percent") is not None and task.get("rise_percent") != "" else 0.3),
                         "rise_scale": task.get("rise_scale"),
                         "max_rise_percent": task.get("max_rise_percent"),
                         "dynamic_thresholds": cfg_dyn,

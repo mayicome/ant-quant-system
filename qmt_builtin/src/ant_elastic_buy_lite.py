@@ -52,7 +52,7 @@ def compute_best_buy_rebound_from_rule(lowest, rule, cfg_dyn=None):
     return compute_best_buy_rebound(
         lowest,
         rule.get("trigger_price"),
-        rule.get("rise_percent") or 0.3,
+        (float(rule.get("rise_percent")) if rule.get("rise_percent") is not None and rule.get("rise_percent") != "" else 0.3),
         rise_scale=rule.get("rise_scale"),
         max_rise_percent=rule.get("max_rise_percent"),
         dynamic_thresholds=dyn,

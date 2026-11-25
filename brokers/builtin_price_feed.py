@@ -43,6 +43,8 @@ class BuiltinPricePoller(QObject):
         self._last_account_emit = 0.0
         self._seen_order_keys: set = set()
         self._order_status_seen: dict = {}
+        # 已完成 PO->sysid 升级检查的合同号：避免每秒重复扫执行记录文件
+        self._po_upgrade_checked: set = set()
         # 柜台快照偶发漏单时，连续缺席 N 轮才从表删除，避免 6↔4 闪烁
         self._order_miss_counts: dict = {}
         self._order_miss_drop_after = 3
@@ -1096,6 +1098,131 @@ class BuiltinPricePoller(QObject):
             return True
         return False
 
+    @staticmethod
+    def _orders_clock_seconds(raw) -> int:
+        """HH:MM:SS / ISO -> 当天秒数；无法解析返回 -1。"""
+        s = str(raw or "").strip()
+        if not s:
+            return -1
+        if "T" in s:
+            s = s.split("T", 1)[1]
+        if " " in s and len(s) > 10 and s[4:5] == "-":
+            s = s.split(" ", 1)[1]
+        parts = s.split(":")
+        if len(parts) < 2:
+            return -1
+        try:
+            h, m = int(parts[0]), int(parts[1])
+            sec = int(float(parts[2])) if len(parts) > 2 else 0
+        except (TypeError, ValueError):
+            return -1
+        return h * 3600 + m * 60 + sec
+
+    def _upgrade_pending_order_ids(self, local_orders, broker_orders) -> None:
+        """PO 占位单拿到柜台合同号后：就地升级执行记录订单号 + 补策略名缓存。
+
+        匹配条件保守：同代码、同方向、同数量、时间相差不超过 5 分钟，
+        且只有一个候选才升级（多候选放弃，防止串单）。哨兵行一律不动。
+        """
+        try:
+            from core.execution_record_manager import (
+                ExecutionRecordManager,
+                is_unique_broker_sysid,
+            )
+        except Exception:
+            return
+        mgr = ExecutionRecordManager()
+        used = set()
+        broker_pool = []
+        for bo in broker_orders or []:
+            if not isinstance(bo, dict):
+                continue
+            sid = str(bo.get("order_sysid") or "").strip()
+            if not is_unique_broker_sysid(sid):
+                continue
+            broker_pool.append(bo)
+        # 已有真实合同号的本地单先占位，PO 单不能抢走它们的柜台行
+        for loc in local_orders or []:
+            if not isinstance(loc, dict):
+                continue
+            sid = str(loc.get("order_sysid") or "").strip()
+            if is_unique_broker_sysid(sid):
+                used.add(sid)
+
+        for loc in local_orders or []:
+            if not isinstance(loc, dict):
+                continue
+            if str(loc.get("order_sysid") or "").strip():
+                continue  # 已带真实号或哨兵（跳过单等）都不动
+            status = str(loc.get("status") or "").strip().lower()
+            if status in ("skipped", "error"):
+                continue
+            code = str(loc.get("stock_code") or "").strip().upper()
+            code6 = code.split(".")[0]
+            side = str(loc.get("side") or "buy").strip().lower()
+            try:
+                vol = int(loc.get("volume") or 0)
+            except (TypeError, ValueError):
+                continue
+            if not code6 or vol <= 0:
+                continue
+            loc_sec = self._orders_clock_seconds(
+                loc.get("at") or loc.get("order_time") or ""
+            )
+            hits = []
+            for bo in broker_pool:
+                sid = str(bo.get("order_sysid") or "")
+                if sid in used:
+                    continue
+                if str(bo.get("stock_code") or "").split(".")[0] != code6:
+                    continue
+                if str(bo.get("side") or "").lower() != side:
+                    continue
+                try:
+                    if int(bo.get("volume") or 0) != vol:
+                        continue
+                except (TypeError, ValueError):
+                    continue
+                bo_sec = self._orders_clock_seconds(
+                    bo.get("order_time") or bo.get("at") or ""
+                )
+                if loc_sec >= 0 and bo_sec >= 0 and abs(bo_sec - loc_sec) > 300:
+                    continue
+                hits.append((abs(bo_sec - loc_sec) if bo_sec >= 0 and loc_sec >= 0 else 0, sid))
+            if len(hits) != 1:
+                continue  # 0 或多候选都放弃，避免串单
+            sid = hits[0][1]
+
+            already = sid in self._po_upgrade_checked
+            if not already:
+                # 用无 sysid 的副本算原始 loc dedupe key（QMT 侧可能已回填过）
+                loc_copy = dict(loc)
+                loc_copy["order_sysid"] = ""
+                old_key = mgr.builtin_order_dedupe_key(loc_copy)
+                try:
+                    mgr.upgrade_po_order_id(old_dedupe_key=old_key, new_order_id=sid)
+                except Exception as e:
+                    if self.logger:
+                        self.logger.debug(f"[builtin_price] 执行记录订单号升级失败: {e}")
+                    continue
+                self._po_upgrade_checked.add(sid)
+            # 内存中的本地单也升级：后续 add_execution_record 按 sys: 去重，不会重复写
+            # results.json 每轮重读、本地单仍是 PO，这一步必须每轮做，不能随已升级标记跳过
+            loc["order_sysid"] = sid
+            used.add(sid)
+
+            name = str(loc.get("strategy_name") or loc.get("reason") or "").strip()
+            if name and self.qmt_adapter is not None:
+                cache = getattr(self.qmt_adapter, "_order_display_strategy_names", None)
+                if isinstance(cache, dict):
+                    cache["sysid:%s" % sid] = name
+                    cache["entrust:%s" % sid] = name
+            if not already and self.logger:
+                self.logger.info(
+                    f"[builtin_price] PO 订单升级 {code} -> {sid}"
+                    + (f"，说明={name}" if name else "")
+                )
+
     def _apply_orders_snapshot(self) -> None:
         """用大 QMT 真实委托状态刷新订单列表；本地 passorder 记录用于图表回写。"""
         try:
@@ -1117,6 +1244,13 @@ class BuiltinPricePoller(QObject):
             local_orders = filter_order_records(local_orders, allow_undated=True)
         except Exception:
             pass
+
+        # PO 占位单：柜台合同号到达后升级执行记录订单号 + 补策略名缓存（须在写执行记录之前）
+        try:
+            self._upgrade_pending_order_ids(local_orders, broker_orders)
+        except Exception as e:
+            if self.logger:
+                self.logger.warning(f"[builtin_price] PO 订单升级检查失败: {e}")
 
         # 订单列表：只展示大 QMT 柜台委托；本地跳过/硬pass/待查占位仅写执行记录与图表回写
         display = []

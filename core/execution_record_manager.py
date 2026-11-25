@@ -148,6 +148,64 @@ class ExecutionRecordManager:
             self.logger.error(f"添加执行记录失败: {str(e)}", exc_info=True)
             return False
 
+    def upgrade_po_order_id(self, *, old_dedupe_key: str, new_order_id: str) -> bool:
+        """把 PO 占位的执行记录就地升级为真实柜台合同号。
+
+        只在 PO 行的 dedupe_key 精确命中时改写 order_id / dedupe_key，
+        不新增记录、不动其他字段；已是真实合同号或目标 sys: 已存在则跳过。
+        """
+        old_key = str(old_dedupe_key or "").strip()
+        sid = str(new_order_id or "").strip()
+        if not old_key.startswith("loc:") or not is_unique_broker_sysid(sid):
+            return False
+        new_key = "sys:%s" % sid
+        try:
+            files = [
+                f
+                for f in os.listdir(self.records_dir)
+                if f.startswith("execution_records_") and f.endswith(".json")
+            ]
+        except Exception:
+            return False
+        changed_any = False
+        for filename in files:
+            file_path = os.path.join(self.records_dir, filename)
+            try:
+                with open(file_path, "r", encoding="utf-8") as f:
+                    records = json.load(f)
+                if not isinstance(records, list):
+                    continue
+                # 目标键已存在（可能已升级/另一笔同号）时不动，避免重复
+                if any(
+                    isinstance(r, dict) and str(r.get("dedupe_key") or "") == new_key
+                    for r in records
+                ):
+                    continue
+                hit = False
+                for rec in records:
+                    if not isinstance(rec, dict):
+                        continue
+                    if str(rec.get("dedupe_key") or "") != old_key:
+                        continue
+                    oid = str(rec.get("order_id") or "")
+                    if not oid.startswith("PO"):
+                        continue
+                    rec["order_id"] = sid
+                    rec["dedupe_key"] = new_key
+                    hit = True
+                    changed_any = True
+                if hit:
+                    with open(file_path, "w", encoding="utf-8") as f:
+                        json.dump(records, f, ensure_ascii=False, indent=2)
+                    if self.logger:
+                        self.logger.info(
+                            f"执行记录订单号已升级: {old_key} -> {new_key}"
+                        )
+            except Exception as e:
+                if self.logger:
+                    self.logger.warning(f"升级执行记录订单号失败 {filename}: {e}")
+        return changed_any
+
     @staticmethod
     def _as_full_exec_time(raw) -> str:
         """解析完整执行时间 YYYY-MM-DD HH:MM:SS；无法解析返回空串。"""
