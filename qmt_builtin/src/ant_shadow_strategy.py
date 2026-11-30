@@ -1729,46 +1729,115 @@ _OPEN_SELL_STATUSES = (
 )
 
 
+def _share_int(row: dict, key: str) -> int:
+    try:
+        return int(float(row.get(key) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _broker_status_int(row: dict) -> int:
+    try:
+        return int(row.get("broker_status"))
+    except (TypeError, ValueError):
+        return -1
+
+
+def _sell_row_still_open(row: dict) -> int:
+    """未完成卖单的剩余股数。已成、已撤、废单返回 0。"""
+    st = str(row.get("status") or "").strip().lower()
+    bst = str(row.get("broker_status_text") or "").strip()
+    bi = _broker_status_int(row)
+    if st in ("filled", "cancelled", "canceled", "rejected", "skipped"):
+        return 0
+    if bst in ("已成", "已撤", "部撤", "废单") or bi in (53, 54, 56, 57):
+        return 0
+    openish = (
+        st in _OPEN_SELL_STATUSES
+        or bst in ("已报", "部成", "已报待撤", "部成待撤")
+        or bi in (50, 51, 52, 55)
+    )
+    if not openish:
+        return 0
+    return max(0, _share_int(row, "volume") - _share_int(row, "traded_volume"))
+
+
+def _price_close(a, b) -> bool:
+    try:
+        return abs(float(a) - float(b)) < 0.001
+    except (TypeError, ValueError):
+        return False
+
+
+def _sell_rows(key: str, code: str, short: str) -> list:
+    rows = (_RESULTS or {}).get(key) or []
+    if not isinstance(rows, list):
+        return []
+    out = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        oc = str(row.get("stock_code") or "").strip().upper()
+        if oc != code and oc.split(".")[0] != short:
+            continue
+        if str(row.get("side") or "").lower() != "sell":
+            continue
+        out.append(row)
+    return out
+
+
+def _match_broker_sell(local: dict, broker_rows: list, used: set) -> object:
+    """同一笔卖单在 orders 与 broker_orders 各有一行时只认柜台那一行。"""
+    local_sysid = str(local.get("order_sysid") or "").strip()
+    local_vol = _share_int(local, "volume")
+    local_px = local.get("price")
+    for i, broker in enumerate(broker_rows):
+        if i in used:
+            continue
+        broker_sysid = str(broker.get("order_sysid") or "").strip()
+        if (
+            local_sysid
+            and local_sysid != "NO_AVAIL"
+            and broker_sysid
+            and local_sysid == broker_sysid
+        ):
+            used.add(i)
+            return broker
+        broker_vol = _share_int(broker, "volume")
+        broker_px = broker.get("price")
+        if broker_px in (None, "", 0, 0.0):
+            broker_px = broker.get("traded_price")
+        if local_vol > 0 and broker_vol == local_vol and _price_close(local_px, broker_px):
+            used.add(i)
+            return broker
+    return None
+
+
 def _local_open_sell_volume(code: str) -> int:
-    """本地未完成卖单剩余量（用于校正尚未刷进 can_use 的占仓）。"""
+    """本地未完成卖单剩余量（用于校正尚未刷进 can_use 的占仓）。
+
+    同一笔卖单在 orders 和 broker_orders 里各有一行时只算一次。
+    两行都还是已报时，700 股会被加成 1400，另一条半仓就被算成可用 0。
+    柜台已成、已撤、废单的不再占仓。
+    """
     code = str(code or "").strip().upper()
     if not code or not isinstance(_RESULTS, dict):
         return 0
     short = code.split(".")[0]
+    broker_rows = _sell_rows("broker_orders", code, short)
+    local_rows = _sell_rows("orders", code, short)
+    used = set()
     total = 0
-    for key in ("orders", "broker_orders"):
-        rows = _RESULTS.get(key) or []
-        if not isinstance(rows, list):
+    for local in local_rows:
+        matched = _match_broker_sell(local, broker_rows, used)
+        if matched is not None:
+            total += _sell_row_still_open(matched)
+        else:
+            total += _sell_row_still_open(local)
+    for i, broker in enumerate(broker_rows):
+        if i in used:
             continue
-        for o in rows:
-            if not isinstance(o, dict):
-                continue
-            oc = str(o.get("stock_code") or "").strip().upper()
-            if oc != code and oc.split(".")[0] != short:
-                continue
-            if str(o.get("side") or "").lower() != "sell":
-                continue
-            st = str(o.get("status") or "").strip().lower()
-            bst = str(o.get("broker_status_text") or "").strip()
-            if st not in _OPEN_SELL_STATUSES and bst not in ("已报", "部成", "已报待撤"):
-                # 数字柜台状态：50已报 51已报待撤 55部成（常见）
-                try:
-                    bi = int(o.get("broker_status"))
-                except (TypeError, ValueError):
-                    bi = -1
-                if bi not in (50, 51, 55):
-                    continue
-            try:
-                vol = int(float(o.get("volume") or 0))
-            except (TypeError, ValueError):
-                vol = 0
-            try:
-                traded = int(float(o.get("traded_volume") or 0))
-            except (TypeError, ValueError):
-                traded = 0
-            left = max(0, vol - traded)
-            if left > 0:
-                total += left
+        total += _sell_row_still_open(broker)
     return int(total)
 
 
