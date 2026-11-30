@@ -38,6 +38,7 @@ STRATEGY_IDS_MZ1_BUY = (
 )
 STRATEGY_IDS_MZ1_SINGLE_BUY = (
     "strategy_dacdcef1",
+    "strategy_861152da",  # 买：开盘单点买入（前日选股True）——single_buy + open
 )
 
 
@@ -581,9 +582,33 @@ def is_mz1_buy_strategy(strategy_id: str = "", name: str = "") -> bool:
     return _mz1_name_matches_ma_buy(n)
 
 
+STRATEGY_IDS_MZ1_OPEN = (
+    "strategy_79d8e0e3",  # 买：开盘弹性买入（best_buy + open）
+    "strategy_861152da",  # 买：开盘单点买入（single_buy + open）
+)
+
+
+def is_mz1_open_buy_strategy(strategy_id: str = "", name: str = "") -> bool:
+    """开盘买入（best_buy 或 single_buy，触发基准=当日开盘价，非 MA10/MA20）。"""
+    sid = str(strategy_id or "").strip()
+    if sid in STRATEGY_IDS_MZ1_OPEN:
+        return True
+    n = str(name or "")
+    return ("开盘弹性" in n or "开盘单点" in n) and ("买" in n)
+
+
+def trigger_mode_for_strategy(strategy_id: str = "", name: str = "") -> str:
+    """QMT 细回测模板的触发基准：open=当日开盘价；默认 ma=MA10/MA20。"""
+    return "open" if is_mz1_open_buy_strategy(strategy_id, name) else "ma"
+
+
 def is_mz1_qmt_buy_strategy(strategy_id: str = "", name: str = "") -> bool:
-    """弹性或单点均可走 QMT 细回测脚本生成 / 批量回测路径。"""
-    return is_mz1_single_buy_strategy(strategy_id, name) or is_mz1_buy_strategy(strategy_id, name)
+    """弹性、单点、开盘弹性均可走 QMT 细回测脚本生成 / 批量回测路径。"""
+    return (
+        is_mz1_single_buy_strategy(strategy_id, name)
+        or is_mz1_buy_strategy(strategy_id, name)
+        or is_mz1_open_buy_strategy(strategy_id, name)
+    )
 
 
 def build_qmt_strategy_source(
@@ -597,6 +622,7 @@ def build_qmt_strategy_source(
     min_order_amount: float = 5000.0,
     rise_percent: float = 0.0,
     fill_mode: str = "best_buy",
+    trigger_mode: str = "ma",
     from_t1: bool = True,
     run_tag: str = "",
     daily_pools: Optional[Dict[str, Dict[str, Any]]] = None,
@@ -677,6 +703,7 @@ def build_qmt_strategy_source(
         "buy_amount_per_stock": float(buy_amount_per_stock),
         "min_order_amount": float(min_order_amount),
         "fill_mode": mode,
+        "trigger_mode": ("open" if str(trigger_mode or "ma").strip().lower() == "open" else "ma"),
         "from_t1": bool(from_t1),
         "run_tag": tag,
         "result_prefix": RESULT_PREFIX,

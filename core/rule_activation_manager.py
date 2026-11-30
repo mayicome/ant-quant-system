@@ -11,7 +11,7 @@ from typing import Iterator, Optional, Set, Tuple
 
 from PyQt5.QtCore import QObject, QTimer, pyqtSignal
 
-from core.rule_activation import _parse_hms, process_activation_for_task
+from core.rule_activation import _parse_hms, process_activation_for_task, stop_arm_time_reached
 from core.clear_branch import (
     clear_branch_is_resolved,
     has_clear_branch,
@@ -32,6 +32,7 @@ class RuleActivationManager(QObject):
         self._tick_connected = False
         # 墙钟补结算：价不变无 tick 时，到点仍能决议 clear_branch
         self._wallclock_missing_logged: Set[str] = set()
+        self._stop_arm_synced: Set[str] = set()
         self._wallclock_timer = QTimer(self)
         self._wallclock_timer.setInterval(1000)
         self._wallclock_timer.timeout.connect(self._on_wallclock_clear_branch)
@@ -208,9 +209,47 @@ class RuleActivationManager(QObject):
             "wallclock_clear_branch": True,
         }
 
+    def _sync_due_stop_arms(self, now_t) -> None:
+        """到了止损起始时间后同步一次武装，突破卖出这时才进 QMT。"""
+        due_keys = []
+        for task_id, task in self._iter_running_tasks():
+            params = task.get("params") if isinstance(task.get("params"), dict) else {}
+            if params.get("task_paused", False):
+                continue
+            rules = params.get("rules")
+            if not isinstance(rules, list):
+                continue
+            for rule in rules:
+                if not isinstance(rule, dict):
+                    continue
+                if not str(rule.get("stop_arm_at") or "").strip():
+                    continue
+                if not rule.get("enabled", True) or rule.get("executed", False):
+                    continue
+                key = "%s|%s" % (task_id, rule.get("id") or rule.get("name") or "")
+                if key in self._stop_arm_synced:
+                    continue
+                if not stop_arm_time_reached(rule):
+                    continue
+                due_keys.append(key)
+        if not due_keys:
+            return
+        try:
+            sync = getattr(self.task_manager, "_sync_rules_armed_if_builtin", None)
+            if callable(sync):
+                sync()
+            self._stop_arm_synced.update(due_keys)
+            self.logger.info("止损起始时间已到，已把突破卖出写入武装")
+        except Exception as e:
+            self.logger.debug("止损起始时间同步武装失败: %s" % e)
+
     def _on_wallclock_clear_branch(self) -> None:
         """每秒扫描：到点仍未决议的 clear_branch，用缓存价补一次结算。"""
         now_t = datetime.now().time()
+        try:
+            self._sync_due_stop_arms(now_t)
+        except Exception as e:
+            self.logger.debug("止损起始时间扫描失败: %s" % e)
         for task_id, task in self._iter_running_tasks():
             params = task.get("params") if isinstance(task.get("params"), dict) else {}
             if params.get("task_paused", False):

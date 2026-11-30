@@ -1950,6 +1950,8 @@ def iter_backtest(ContextInfo):
         or "09:50:00"
     ).strip() or "09:50:00"
     branch_sec = _parse_hms(branch_at_s) or (9 * 3600 + 50 * 60)
+    stop_arm_s = str(CFG.get("stop_arm_at") or "").strip()
+    stop_arm_sec = _parse_hms(stop_arm_s) if stop_arm_s else None
     if CFG.get("clear_branch_enabled") is None:
         clear_branch_on = bool(is_ind)
     else:
@@ -2432,13 +2434,16 @@ def iter_backtest(ContextInfo):
                         limit_up,
                     )
                     if stop_px > 0:
-                        day_intents.append({
+                        _stop_intent = {
                             "kind": "breakthrough_sell",
                             "name": NAME_STOP_BUY,
                             "leg": "%s:STOP_BUY:%s" % (c6, ymd),
                             "trigger": float(stop_px),
                             "volume": int(avail),
-                        })
+                        }
+                        if stop_arm_sec is not None:
+                            _stop_intent["after_sec"] = stop_arm_sec
+                        day_intents.append(_stop_intent)
 
             if strength_keep and post_expiry and avail >= 100:
                 seed_hp = float(st.get("period_high") or 0)
@@ -2549,6 +2554,28 @@ def iter_backtest(ContextInfo):
                         "force": force, "is_clear": True,
                     })
 
+            if (
+                bool(CFG.get("day1_clear_if_no_leg"))
+                and (not is_ind)
+                and (not is_surge)
+                and hold_n is not None
+                and di == 2
+                and di != int(hold_n)
+                and avail >= 100
+            ):
+                d1_px = round(float(limit_up) - float(tick_sz), prec) if limit_up > 0 else 0.0
+                day_intents.append({
+                    "kind": "scheduled_clear",
+                    "name": "马总1卖-第1日无腿成交清仓",
+                    "leg": "%s:D1CLEAR:%s" % (c6, ymd),
+                    "trigger": float(d1_px),
+                    "drop": 0.0,
+                    "volume": int(avail),
+                    "force": d1_px <= 0,
+                    "is_clear": True,
+                    "clear_if_no_leg_filled": True,
+                })
+
             # 同一天多条规则先各自找出成交点，再按时间先后扣仓。
             # 挂在前面、但下午才成交的弹性，不能抢走早上已经触发的止损。
             # 同一秒仍按挂出顺序：开盘弹性先于止损。
@@ -2565,6 +2592,15 @@ def iter_backtest(ContextInfo):
                     continue
                 planned.append((int(sec), _idx, intent, fill))
             planned.sort(key=lambda item: (item[0], item[1]))
+            # 第1日无腿成交清仓：到点时若已有其他卖出成交，整条跳过，不卖剩余。
+            d1_rows = [item for item in planned if item[2].get("clear_if_no_leg_filled")]
+            if d1_rows:
+                d1_sec = int(d1_rows[0][0])
+                if any(
+                    (not item[2].get("clear_if_no_leg_filled")) and int(item[0]) <= d1_sec
+                    for item in planned
+                ):
+                    planned = [item for item in planned if not item[2].get("clear_if_no_leg_filled")]
             for _sec, _idx, intent, fill in planned:
                 hold = _full_lot(int(st.get("volume") or 0))
                 avail = _available_qty(st, day_d, from_t1)

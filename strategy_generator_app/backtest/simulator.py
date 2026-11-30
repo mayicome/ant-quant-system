@@ -950,6 +950,71 @@ def _check_fill_buy(rule_type: str, intent: Dict[str, Any], last_price: float) -
     return False
 
 
+_SLEEVE_FILLED_MARKS = (
+    "开盘涨幅弹性半仓",
+    "涨停即清仓",
+    "开板突破卖",
+    "主板涨幅弹性清仓",
+    "非主板涨幅弹性清仓",
+)
+
+
+def _other_sell_filled_today(
+    trades: List[Dict[str, Any]], code_6: str, date_str: str, this_name: str
+) -> bool:
+    """当天除本条清仓以外，已有卖出成交。"""
+    this_name = str(this_name or "")
+    for t in trades or []:
+        if str(t.get("code") or "") != code_6:
+            continue
+        if str(t.get("date") or "") != date_str:
+            continue
+        if str(t.get("side") or "") != "sell":
+            continue
+        try:
+            if int(t.get("volume") or 0) <= 0:
+                continue
+        except (TypeError, ValueError):
+            continue
+        name = str(t.get("rule_name") or "")
+        if this_name and name == this_name:
+            continue
+        return True
+    return False
+
+
+def _scheduled_clear_blocked_by_legs(
+    intent: Dict[str, Any], trades: List[Dict[str, Any]], code_6: str, date_str: str
+) -> bool:
+    if intent.get("cancel_if_sleeve_filled") and _sleeve_sold_today(trades, code_6, date_str):
+        return True
+    if intent.get("clear_if_no_leg_filled") and _other_sell_filled_today(
+        trades, code_6, date_str, str(intent.get("name") or "")
+    ):
+        return True
+    return False
+
+
+def _sleeve_sold_today(trades: List[Dict[str, Any]], code_6: str, date_str: str) -> bool:
+    """当天开盘弹性或涨停/弹性清仓已经成交，则不再做第1日收盘清弱。"""
+    for t in trades or []:
+        if str(t.get("code") or "") != code_6:
+            continue
+        if str(t.get("date") or "") != date_str:
+            continue
+        if str(t.get("side") or "") != "sell":
+            continue
+        try:
+            if int(t.get("volume") or 0) <= 0:
+                continue
+        except (TypeError, ValueError):
+            continue
+        name = str(t.get("rule_name") or "")
+        if any(mark in name for mark in _SLEEVE_FILLED_MARKS):
+            return True
+    return False
+
+
 def _check_fill_sell(rule_type: str, intent: Dict[str, Any], last_price: float, tick_time: Optional[datetime] = None, scheduled_time: Optional[str] = None) -> bool:
     """卖出类：当前 tick 是否满足成交条件；scheduled_clear 需时间匹配。
 
@@ -2002,11 +2067,13 @@ def simulate_fills_with_ticks(
                     to_remove.append(idx)
                     continue
                 if rule_type in ("single_sell", "breakthrough_sell", "best_sell"):
-                    from core.rule_activation import rule_activation_allows_trigger
+                    from core.rule_activation import rule_activation_allows_trigger, stop_arm_time_reached
 
                     sim_rule = dict(intent)
                     sim_rule["type"] = rule_type
                     if not rule_activation_allows_trigger(sim_rule):
+                        continue
+                    if rule_type == "breakthrough_sell" and not stop_arm_time_reached(sim_rule, tick_dt):
                         continue
                 if _smart_sell_backtest_enabled() and idx in smart_sell_state:
                     ss = smart_sell_state[idx]
@@ -2255,6 +2322,9 @@ def simulate_fills_with_ticks(
                             f"first_hit={_fmt_trade_time(_tp0)} elapsed_s={_el_s:.2f}"
                         )
                 elif rule_type == "scheduled_clear":
+                    if _scheduled_clear_blocked_by_legs(intent, trades, code_6, date_str):
+                        to_remove.append(idx)
+                        continue
                     sched_str = (intent.get("scheduled_clear_time") or "").strip()
                     trigger_px = float(intent.get("price") or 0)
                     force_clear = bool(intent.get("scheduled_clear_force")) or bool(
@@ -2464,6 +2534,9 @@ def simulate_fills_with_ticks(
         )
         if not force_clear and trigger_px <= 0:
             force_clear = not bool(intent.get("scheduled_clear_every_day"))
+        if _scheduled_clear_blocked_by_legs(intent, trades, code_6, date_str):
+            removed_indices.add(idx)
+            continue
         chosen = None
         for row in code_ticks:
             if len(row) < 7:

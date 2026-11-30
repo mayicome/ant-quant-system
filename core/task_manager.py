@@ -1345,12 +1345,15 @@ class TaskManager(QObject):
                         self._schedule_qmt_ack_recheck(15000)
             except Exception as e:
                 self.logger.debug("schedule qmt ack recheck skipped: %s" % e)
-            if self._ui_boot_pending and self.tasks:
-                self._publish_qmt_session(ui_boot=True)
+            # 会话已由 sync_rules_armed 在任务集合变化时写入。
+            # 这里只补启动标志：规则文件早已有任务、这次签名没变，仍要把 ui_boot 送进 QMT。
+            if (
+                self._ui_boot_pending
+                and self.tasks
+                and not changed
+                and self._publish_qmt_session(ui_boot=True)
+            ):
                 self._ui_boot_pending = False
-                return
-            if session_changed:
-                self._publish_qmt_session()
         except Exception as e:
             self.logger.debug("sync rules_armed skipped: %s" % e)
 
@@ -1581,14 +1584,19 @@ class TaskManager(QObject):
                 self._ui_boot_pending = False
                 return
             from utils.rules_armed_sync import sync_rules_armed
-            sync_rules_armed(self, self.qmt_adapter, logger=self.logger)
-            self._publish_qmt_session(ui_boot=True)
-            self._ui_boot_pending = False
+            changed = sync_rules_armed(self, self.qmt_adapter, logger=self.logger)
+            # 规则有变化时 sync 已经写过会话。签名没变时再补一次启动标志。
+            if (
+                self._ui_boot_pending
+                and not changed
+                and self._publish_qmt_session(ui_boot=True)
+            ):
+                self._ui_boot_pending = False
         except Exception as e:
             self.logger.debug("启动会话写入跳过: %s" % e)
 
-    def _publish_qmt_session(self, ui_boot=False) -> None:
-        """把刚写好的 rules_armed 整份打进 QMT 会话文件。"""
+    def _publish_qmt_session(self, ui_boot=False) -> bool:
+        """把刚写好的 rules_armed 整份打进 QMT 会话文件。写出返回 True，跳过返回 False。"""
         try:
             from tools.export_qmt_session import OUT, deploy_session_file, export_enabled
             import json as _json
@@ -1610,10 +1618,15 @@ class TaskManager(QObject):
                         old_n = 0
                     else:
                         old_n = prev.count('"task_id"')
+                # 启动时规则还没写上：不要把空会话推进 QMT。
+                # 否则模型先载入 tasks=[]，几秒后规则到了也不会再写会话。
+                if ui_boot and new_n == 0:
+                    self.logger.info("启动时武装任务仍为空，暂不写入空 QMT 会话")
+                    return False
                 # 空→空且非启动：别反复改 mtime，否则 QMT 连打 n:0 武装回执
                 if (not ui_boot) and new_n == 0 and (old_n == 0):
                     self.logger.debug("QMT 会话已是空任务，跳过重复写入")
-                    return
+                    return False
                 # 仍有运行中任务但武装列表空（熔断关规则等）：不要把空会话推给 QMT，
                 # 否则会打出 n:0 盖掉带 ids 的武装回执；卸装只走人工停/删图表。
                 if (not ui_boot) and new_n == 0:
@@ -1639,7 +1652,7 @@ class TaskManager(QObject):
                             "运行中=%d 但武装为空，跳过写入空 QMT 会话（保留上次 tasks≈%s）"
                             % (running_n, old_n)
                         )
-                        return
+                        return False
             except Exception:
                 pass
 
@@ -1647,10 +1660,10 @@ class TaskManager(QObject):
             target = deploy_session_file()
         except SystemExit as e:
             self.logger.info("跳过自动写入 QMT 会话: %s" % e)
-            return
+            return False
         except Exception as e:
             self.logger.warning("自动写入 QMT 会话失败: %s" % e)
-            return
+            return False
         tasks = session.get("tasks") or []
         enabled = sum(1 for t in tasks if isinstance(t, dict) and t.get("enabled", True))
         if ui_boot:
@@ -1663,7 +1676,8 @@ class TaskManager(QObject):
                 "任务变化已写入 QMT 会话 tasks=%d enabled=%d -> %s"
                 % (len(tasks), enabled, target)
             )
-    
+        return True
+
     @staticmethod
     def _normalize_stock_code(sc):
         """统一为 6 位股票代码，供合并/去重使用"""

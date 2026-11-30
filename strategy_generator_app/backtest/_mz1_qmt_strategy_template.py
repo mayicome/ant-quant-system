@@ -786,6 +786,25 @@ def _fmt_tick_time(tm):
     return s
 
 
+def _open_by_ymd(ContextInfo, full_code, daily_start, end_s):
+    """开盘价腿专用：返回 {yyyymmdd: 当日 open}，仅 trigger_mode=open 时调用。"""
+    daily, err = _get_market(ContextInfo, full_code, "1d", daily_start, end_s)
+    d_times = _series(daily, "time", "stamp")
+    d_open = _series(daily, "open", "Open", "openPrice", "open_price")
+    d_ymd = _as_ymd_list(d_times)
+    out = {}
+    for i, y in enumerate(d_ymd):
+        if not y or i >= len(d_open):
+            continue
+        try:
+            op = float(d_open[i])
+        except (TypeError, ValueError):
+            continue
+        if op > 0:
+            out[y] = op
+    return out
+
+
 def _daily_maps(ContextInfo, full_code, daily_start, end_s):
     """Return (ymds_ord, closes_ord, low_by_ymd) ascending by ymd."""
     daily, err = _get_market(ContextInfo, full_code, "1d", daily_start, end_s)
@@ -864,6 +883,9 @@ def iter_backtest(ContextInfo):
     fill_mode = str(CFG.get("fill_mode") or "best_buy").strip() or "best_buy"
     if fill_mode != "single_buy":
         fill_mode = "best_buy"
+    trigger_mode = str(CFG.get("trigger_mode") or "ma").strip().lower()
+    if trigger_mode != "open":
+        trigger_mode = "ma"
     from_t1 = bool(CFG.get("from_t1", True))
     run_start_hms = _parse_hms(CFG.get("strategy_run_start_time") or "09:30")
     run_end_hms = _parse_hms(CFG.get("strategy_run_end_time") or "15:00")
@@ -872,9 +894,11 @@ def iter_backtest(ContextInfo):
     if fill_mode == "single_buy":
         leg_ma10 = "马总1单点-跌破MA10"
         leg_ma20 = "马总1单点-跌破MA20"
+        leg_open = "开盘单点买入"
     else:
         leg_ma10 = "马总1-跌破MA10"
         leg_ma20 = "马总1-跌破MA20"
+        leg_open = "开盘弹性买入"
 
     def _fill_leg(times, lasts, lows, trigger):
         if fill_mode == "single_buy":
@@ -886,6 +910,14 @@ def iter_backtest(ContextInfo):
             times, lasts, lows, trigger, rise_pct,
             run_start_hms=run_start_hms, run_end_hms=run_end_hms,
         )
+
+    open_cache = {}
+
+    def _leg_open_px(full_code, ymd):
+        """当日开盘价（trigger_mode=open 专用），带缓存。"""
+        if full_code not in open_cache:
+            open_cache[full_code] = _open_by_ymd(ContextInfo, full_code, start_s, end_s)
+        return open_cache[full_code].get(ymd)
 
     if start_d is None or end_d is None:
         _emit("ERROR", {"msg": "bad start/end"})
@@ -1100,14 +1132,19 @@ def iter_backtest(ContextInfo):
                     skip["no_last"] += 1
                     continue
 
-                for leg, ma_px, leg_name, ma_period in (
-                    ("MA10", ma10, leg_ma10, 10),
-                    ("MA20", ma20, leg_ma20, 20),
-                ):
+                if trigger_mode == "open":
+                    op = _leg_open_px(full_code, ymd)
+                    legs = (("OPEN", op, leg_open, 0),) if op is not None else ()
+                else:
+                    legs = (
+                        ("MA10", ma10, leg_ma10, 10),
+                        ("MA20", ma20, leg_ma20, 20),
+                    )
+                for leg, ma_px, leg_name, ma_period in legs:
                     key = "%s:%s" % (c6, leg)
                     if key in filled:
                         continue
-                    if _already_touched_leg(
+                    if trigger_mode != "open" and _already_touched_leg(
                         ymds_ord, closes_ord, low_by_ymd, sel_d, entry_window, from_t1, day, ma_period
                     ):
                         skip["already"] += 1
@@ -1120,7 +1157,8 @@ def iter_backtest(ContextInfo):
                     if fill_px is None:
                         skip["no_break"] += 1
                         continue
-                    vol = _vol_for(half, fill_px, min_order)
+                    leg_amount = amount_per if trigger_mode == "open" else half
+                    vol = _vol_for(leg_amount, fill_px, min_order)
                     if vol <= 0:
                         skip["no_vol"] += 1
                         continue
@@ -1173,14 +1211,19 @@ def iter_backtest(ContextInfo):
                     skip["no_last"] += 1
                     continue
 
-                for leg, ma_px, leg_name, ma_period in (
-                    ("MA10", ma10, leg_ma10, 10),
-                    ("MA20", ma20, leg_ma20, 20),
-                ):
+                if trigger_mode == "open":
+                    op = _leg_open_px(full_code, ymd)
+                    legs = (("OPEN", op, leg_open, 0),) if op is not None else ()
+                else:
+                    legs = (
+                        ("MA10", ma10, leg_ma10, 10),
+                        ("MA20", ma20, leg_ma20, 20),
+                    )
+                for leg, ma_px, leg_name, ma_period in legs:
                     key = "%s:%s" % (c6, leg)
                     if key in filled:
                         continue
-                    if _already_touched_leg(
+                    if trigger_mode != "open" and _already_touched_leg(
                         ymds_ord, closes_ord, low_by_ymd, sel_d, entry_window, from_t1, day, ma_period
                     ):
                         skip["already"] += 1
@@ -1193,7 +1236,8 @@ def iter_backtest(ContextInfo):
                     if fill_px is None:
                         skip["no_break"] += 1
                         continue
-                    vol = _vol_for(half, fill_px, min_order)
+                    leg_amount = amount_per if trigger_mode == "open" else half
+                    vol = _vol_for(leg_amount, fill_px, min_order)
                     if vol <= 0:
                         skip["no_vol"] += 1
                         continue

@@ -4601,6 +4601,14 @@ class MainWindowExt(Ui_mainWindow):
             except Exception as e:
                 self.logger.warning(f"[启动全部] 同步图表失败: {e}")
 
+        # 载入时任务还没运行，武装是空的，不能在那一步写 QMT 会话。
+        # 全部标成运行中之后再同步一次，止损才会进正在跑的模型。
+        if started and self.task_manager is not None:
+            try:
+                self.task_manager._sync_rules_armed_if_builtin()
+            except Exception as e:
+                self.logger.warning(f"[启动全部] 同步 QMT 会话失败: {e}")
+
         return started, failed
 
     def stop_all_tasks(self):

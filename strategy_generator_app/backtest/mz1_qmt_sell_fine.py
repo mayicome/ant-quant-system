@@ -47,6 +47,8 @@ def plan_qmt_tick_range(*args, **kwargs):
 STRATEGY_IDS_MZ1_SELL = (
     "strategy_5a1fa73f",  # 开盘涨幅弹性半仓+近涨停弹性半仓
     "strategy_fd561fb3",  # 同上 + T点封板分支
+    "strategy_e7c2a91b",  # 同上 + 止损起始时间
+    "strategy_c4e8a17d",  # 同上 + 第1日无腿成交清仓
 )
 STRATEGY_IDS_INTRADAY_NEXT_DAY_SELL = (
     "strategy_c28a378b",
@@ -300,6 +302,9 @@ def parse_strategy_code_str_constants(strategy_code: str = "") -> Dict[str, str]
     m = re.search(r'CLEAR_BRANCH_AT\s*=\s*["\']([^"\']+)["\']', text)
     if m:
         out["clear_branch_at"] = str(m.group(1)).strip()
+    m = re.search(r'STOP_LOSS_ARM_AT\s*=\s*["\']([^"\']+)["\']', text)
+    if m:
+        out["stop_arm_at"] = str(m.group(1)).strip()
     m = re.search(r'SCHEDULED_CLEAR_MODE\s*=\s*["\']([^"\']+)["\']', text)
     if m:
         out["scheduled_clear_mode"] = str(m.group(1)).strip()
@@ -494,6 +499,9 @@ def build_qmt_strategy_source(
     else:
         sp.setdefault("stop_loss_from_buy_percent", 0.0)
     code_strs_all = parse_strategy_code_str_constants(strategy_code)
+    day1_clear_if_no_leg = bool(
+        re.search(r"(?m)^\s*DAY1_CLEAR_IF_NO_LEG\s*=\s*True\b", strategy_code or "")
+    )
     strength_keep = variant == SELL_VARIANT_MZ1 and strategy_uses_strength_keep(strategy_code)
     # 马总卖 fd561fb3 的清仓腿带 CLEAR_BRANCH_AT；5a1fa73f 没有。次日了结默认开。
     # 强势留半这只策略明确不挂 T 点，残留常量也不能打开封板。
@@ -558,6 +566,8 @@ def build_qmt_strategy_source(
         "strategy_id": str(strategy_id or ""),
         "strategy_name": str(strategy_name or ""),
         "clear_branch_at": str(sp.get("clear_branch_at") or "09:50:00"),
+        "stop_arm_at": str(code_strs_all.get("stop_arm_at") or ""),
+        "day1_clear_if_no_leg": bool(day1_clear_if_no_leg),
         "clear_branch_enabled": bool(clear_branch_enabled),
         "scheduled_clear_mode": str(clear_mode or ""),
         "profit_keep_pct": float(sp.get("profit_keep_pct") or 6.0),

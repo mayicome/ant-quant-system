@@ -311,6 +311,20 @@ class ScheduledClearManager(QObject):
                 continue
 
             rule_name = rule.get("name", "未命名")
+            if rule.get("clear_if_no_leg_filled"):
+                from core.day1_no_leg_clear import other_sell_leg_executed
+
+                sibs = (task.get("params") or {}).get("rules") or []
+                if other_sell_leg_executed(sibs, rule):
+                    self.logger.info(
+                        f"[{stock_code}] [集中调度] 定时清仓「{rule_name}」跳过："
+                        f"当天已有其他卖出腿成交"
+                    )
+                    rule["pending_tick_execution"] = False
+                    rule["scheduled_clear_executed"] = True
+                    rule["scheduled_clear_order_attempted"] = False
+                    self._persist_task_rules(task)
+                    continue
             trigger_price = float(rule.get("price", 0) or 0)
             force = scheduled_clear_is_force(rule)
 

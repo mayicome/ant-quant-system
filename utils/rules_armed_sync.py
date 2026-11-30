@@ -312,6 +312,23 @@ def _set_rules_armed_session_flag(task_manager, flag: bool) -> None:
         pass
 
 
+def _push_qmt_session_after_rules(task_manager) -> None:
+    """规则集合变了就写 QMT 会话。启动时空任务由 _publish 自己拒绝，并留下待写标志。"""
+    publish = getattr(task_manager, "_publish_qmt_session", None)
+    if not callable(publish):
+        return
+    ui_boot = bool(getattr(task_manager, "_ui_boot_pending", False))
+    try:
+        wrote = bool(publish(ui_boot=ui_boot))
+    except Exception:
+        return
+    if wrote and ui_boot:
+        try:
+            task_manager._ui_boot_pending = False
+        except Exception:
+            pass
+
+
 def build_armed_tasks(task_manager) -> List[Dict[str, Any]]:
     """将运行中的单点买卖、突破买卖规则导出为 armed tasks。"""
     from core.trading_config import (
@@ -362,9 +379,14 @@ def build_armed_tasks(task_manager) -> List[Dict[str, Any]]:
                 continue
             # 延迟激活 / 清仓T点分支未决议：不武装，避免 QMT 侧提前触发
             try:
-                from core.rule_activation import rule_activation_allows_trigger
+                from core.rule_activation import (
+                    rule_activation_allows_trigger,
+                    stop_arm_time_reached,
+                )
 
                 if not rule_activation_allows_trigger(rule):
+                    continue
+                if not stop_arm_time_reached(rule):
                     continue
             except Exception:
                 pass
@@ -437,6 +459,8 @@ def build_armed_tasks(task_manager) -> List[Dict[str, Any]]:
                 }
                 sc_row.update(_armed_market_clear_flag(rule))
                 _copy_keep_half_fields(rule, sc_row)
+                if rule.get("clear_if_no_leg_filled"):
+                    sc_row["clear_if_no_leg_filled"] = True
                 armed.append(normalize_armed_task(sc_row))
                 continue
             if rule_type in ("grid_buy", "grid_sell"):
@@ -1677,6 +1701,8 @@ def sync_rules_armed(
                 task_manager._rules_armed_published_at = time.time()
         except Exception:
             pass
+        if session_changed:
+            _push_qmt_session_after_rules(task_manager)
         if logger is not None:
             if not session_changed:
                 logger.info(

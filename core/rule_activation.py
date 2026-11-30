@@ -146,6 +146,27 @@ def normalize_activation(rule: dict) -> None:
             act["level"] = None
 
 
+def stop_arm_time_reached(rule: dict, now: Optional[datetime] = None) -> bool:
+    """止损起始时间。没写 stop_arm_at 则立即允许。未到点返回 False。"""
+    raw = str((rule or {}).get("stop_arm_at") or "").strip()
+    if not raw:
+        return True
+    arm_at = _parse_hms(raw)
+    if arm_at is None:
+        return True
+    cur = now if now is not None else datetime.now()
+    if isinstance(cur, datetime):
+        cur_t = cur.time()
+    elif isinstance(cur, dt_time):
+        cur_t = cur
+    else:
+        parsed = _parse_hms(cur)
+        if parsed is None:
+            return True
+        cur_t = parsed
+    return cur_t >= arm_at
+
+
 def rule_activation_allows_trigger(rule: dict) -> bool:
     """是否已过激活决策且允许参与触发检查。"""
     # 清仓 T 点分支：未决议前一律不允许触发（含 best_sell）
@@ -227,6 +248,12 @@ def rule_activation_chart_suffix(rule: dict) -> str:
             parts.append(f"\n{at}激活·{cond}·已激活")
         else:
             parts.append(f"\n{at}激活·{cond}·已跳过")
+    arm_at = str((rule or {}).get("stop_arm_at") or "").strip()
+    if arm_at:
+        if stop_arm_time_reached(rule):
+            parts.append(f"\n{arm_at}起止损")
+        else:
+            parts.append(f"\n{arm_at}前不止损")
     return "".join(parts)
 
 

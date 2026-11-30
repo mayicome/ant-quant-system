@@ -719,7 +719,14 @@ def _filter_hold_day_force_intents_for_sim_day(
             di = int(day_map.get(c6)) if c6 in day_map else None
         except (TypeError, ValueError):
             di = None
-        if di is None or di == hold_n_i:
+        want = hold_n_i
+        raw_want = it.get("scheduled_clear_sell_day_index")
+        if raw_want not in (None, ""):
+            try:
+                want = int(raw_want)
+            except (TypeError, ValueError):
+                want = hold_n_i
+        if di is None or di == want:
             out.append(it)
     return out
 
@@ -1650,6 +1657,18 @@ def run_backtest_segmented(
             params_for_run["positions_baseline"] = positions_baseline_for_strategy_params(
                 positions_baseline
             )
+            # 跌破买入价止损读 params.positions_cost。用当日持仓均价，随买入注入更新。
+            _cost_map: Dict[str, float] = {}
+            for _c6, _pos in (positions or {}).items():
+                try:
+                    _cv = float((_pos or {}).get("cost") or 0)
+                    _vv = int((_pos or {}).get("volume") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if _vv > 0 and _cv > 0:
+                    _cost_map[_norm_code6(_c6)] = _cv
+            if _cost_map:
+                params_for_run["positions_cost"] = _cost_map
             params_for_run["backtest_trade_day_index"] = int(bt_trade_day_index)
             params_for_run["backtest_trade_date"] = fill_day.strftime("%Y-%m-%d")
             if not strategy_uses_scheduled_clear(strategy_code, params_for_run, seg_name):

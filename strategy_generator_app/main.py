@@ -7956,7 +7956,10 @@ class StrategyGeneratorMainWindow(QMainWindow):
             getattr(m, "is_mz1_single_buy_strategy", lambda *_: False)(sid, name)
         )
         is_mz1_elastic = bool(m.is_mz1_buy_strategy(sid, name))
-        if not is_mz1_elastic and not is_mz1_single:
+        is_mz1_open = bool(
+            getattr(m, "is_mz1_open_buy_strategy", lambda *_: False)(sid, name)
+        )
+        if not is_mz1_elastic and not is_mz1_single and not is_mz1_open:
             reply = QMessageBox.question(
                 self,
                 "生成QMT细回测脚本",
@@ -8073,6 +8076,9 @@ class StrategyGeneratorMainWindow(QMainWindow):
                     return
         try:
             _mz1_fill_mode = "single_buy" if is_mz1_single else "best_buy"
+            _mz1_trigger_mode = str(
+                getattr(m, "trigger_mode_for_strategy", lambda *_: "ma")(sid, name)
+            )
             src = m.build_qmt_strategy_source(
                 codes=codes,
                 selection_date_by_code=sel_map,
@@ -8083,6 +8089,7 @@ class StrategyGeneratorMainWindow(QMainWindow):
                 min_order_amount=min_order,
                 rise_percent=rise,
                 fill_mode=_mz1_fill_mode,
+                trigger_mode=_mz1_trigger_mode,
                 from_t1=from_t1,
                 strategy_generation_time=self._backtest_page_time_params()["strategy_generation_time"],
                 strategy_run_start_time=self._backtest_page_time_params()["strategy_run_start_time"],
@@ -10413,6 +10420,9 @@ class StrategyGeneratorMainWindow(QMainWindow):
             getattr(m, "is_mz1_single_buy_strategy", lambda *_: False)(sid_live, name_live)
         )
         _mz1_fill_mode = "single_buy" if is_mz1_single else "best_buy"
+        _mz1_trigger_mode = str(
+            getattr(m, "trigger_mode_for_strategy", lambda *_: "ma")(sid_live, name_live)
+        )
         sp_disk = m.load_mz1_strategy_params()
         amount = float(sp_disk.get("buy_amount_per_stock") or 50000)
         min_order = float(sp_disk.get("min_order_amount") or 5000)
@@ -10634,6 +10644,7 @@ class StrategyGeneratorMainWindow(QMainWindow):
                 min_order_amount=min_order,
                 rise_percent=rise,
                 fill_mode=_mz1_fill_mode,
+                trigger_mode=_mz1_trigger_mode,
                 from_t1=from_t1,
                 daily_pools=daily_pools,
                 strategy_generation_time=_tparams["strategy_generation_time"],

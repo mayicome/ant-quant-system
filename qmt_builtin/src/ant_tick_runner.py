@@ -949,6 +949,22 @@ class ShadowTickRunner:
             px = float(start_price or 0)
         return px
 
+    def _other_sell_leg_done(self, code: str, st: _PrefixState, exclude_tid: str) -> bool:
+        """同代码已有单点/突破/弹性卖出任务结束，视为当天有腿成交。"""
+        for task in self._tasks_by_code.get(code, []):
+            tid = str(task.get("task_id") or "")
+            if not tid or tid == str(exclude_tid or ""):
+                continue
+            if tid not in st.done_task_ids:
+                continue
+            if str(task.get("rule_type") or "") in (
+                "single_sell",
+                "breakthrough_sell",
+                "best_sell",
+            ):
+                return True
+        return False
+
     def _process_row(self, code: str, row: Dict[str, Any]) -> List[Dict[str, Any]]:
         events: List[Dict[str, Any]] = []
         st = self._states[code]
@@ -1006,6 +1022,25 @@ class ShadowTickRunner:
                     rule_time = _dt_time(14, 56, 0)
                 cur = now.time()
                 if cur < rule_time:
+                    continue
+                if task.get("clear_if_no_leg_filled") and self._other_sell_leg_done(
+                    code, st, tid
+                ):
+                    events.append(
+                        self._event(
+                            code,
+                            "scheduled_clear_skip",
+                            tick_time,
+                            trigger,
+                            msg="day1 clear skipped: leg filled",
+                            task_id=tid,
+                            last_price=lp,
+                            max_volume=vol,
+                            use_market_order=want_mkt,
+                            detail="clear_if_no_leg_filled",
+                        )
+                    )
+                    st.done_task_ids.add(tid)
                     continue
                 elapsed = (
                     cur.hour * 3600

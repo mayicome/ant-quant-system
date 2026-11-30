@@ -172,6 +172,8 @@ def normalize_armed_task(raw: Dict[str, Any]) -> Dict[str, Any]:
         out["open_buy_ask"] = bool(raw.get("open_buy_ask"))
     if raw.get("use_market_order"):
         out["use_market_order"] = True
+    if raw.get("clear_if_no_leg_filled"):
+        out["clear_if_no_leg_filled"] = True
     if raw.get("cash_wait_active"):
         out["cash_wait_active"] = True
         try:

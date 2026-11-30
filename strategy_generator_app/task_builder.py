@@ -448,7 +448,10 @@ def _make_rule_dict(
                 }
                 if lu > 0:
                     out["clear_branch"]["limit_up"] = round(lu, 4)
-        elif intent.get("limit_up") is not None and str(intent.get("limit_up")).strip() != "":
+        arm_at = str(intent.get("stop_arm_at") or "").strip()
+        if arm_at:
+            out["stop_arm_at"] = arm_at
+        if (not cba) and intent.get("limit_up") is not None and str(intent.get("limit_up")).strip() != "":
             # 无分支时也允许透传 limit_up（开盘买入等已有路径之外的卖出腿）
             rtype = str(out.get("type") or "").strip()
             if rtype in ("single_sell", "best_sell", "breakthrough_sell"):
@@ -621,6 +624,8 @@ def _make_rule_dict(
                 out["scheduled_clear_sell_day_index"] = int(sell_n)
             except (TypeError, ValueError):
                 pass
+        if _truthy_flag(intent.get("clear_if_no_leg_filled")):
+            out["clear_if_no_leg_filled"] = True
         return _finish(out)
     if rule_type == "cage_buy":
         return _finish({
