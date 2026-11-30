@@ -359,6 +359,11 @@ def _broker_row(rec):
     sysid = str(rec.get("order_sysid") or "").strip()
     if not code and not sysid:
         return None
+    at = str(rec.get("order_at") or "")[:19]
+    order_tm = str(rec.get("order_time") or "")[:16]
+    # tm 必须是「委托时刻」：order_time 在成交后被柜台改写成成交时间（如已报13:16:30→已成13:17:39），
+    # 直接用它会让 UI 把成交时间当委托时间显示。order_at 是稳定的委托时刻，优先取它的时钟部分。
+    insert_tm = at[11:19] if len(at) >= 19 else ""
     row = {
         "c": code,
         "n": str(rec.get("stock_name") or "")[:16],
@@ -369,9 +374,11 @@ def _broker_row(rec):
         "tv": int(rec.get("traded_volume") or 0),
         "tp": float(rec.get("traded_price") or 0),
         "id": sysid,
-        "tm": str(rec.get("order_time") or "")[:16],
+        "tm": insert_tm or order_tm,
     }
-    at = str(rec.get("order_at") or "")[:19]
+    # tt 单独承载成交时刻，供需要时展示，不再污染委托时间
+    if order_tm and order_tm != (insert_tm or order_tm):
+        row["tt"] = order_tm
     if at:
         row["at"] = at
     return row

@@ -2845,12 +2845,13 @@ def _handle_order_events(ContextInfo, events, datas, quote_gate: bool = False) -
                     ref_price=float(last_px or trig or 0),
                 )
             else:
-                sell_px = po.resolve_sell_limit_price(
+                sell_px, sell_src = po.resolve_sell_limit_price(
                     code,
                     last_price=last_px,
                     trigger_price=trig,
                     tick_row=tick_dict,
                     allow_last_price_fallback=True,
+                    with_source=True,
                 )
                 if quote_gate and float(sell_px or 0) <= 0:
                     _unlock_order_task(code, tid, gi_raw, ev_type)
@@ -2874,53 +2875,59 @@ def _handle_order_events(ContextInfo, events, datas, quote_gate: bool = False) -
                     vol,
                     strategy_name=strategy_name,
                     user_order_id=uid,
+                    price_source=sell_src,
                 )
         elif ev_type == "tb_pass":
-            buy_px = po.resolve_buy_limit_price(
+            buy_px, buy_src = po.resolve_buy_limit_price(
                 code,
                 last_price=last_px,
                 trigger_price=trig,
                 tick_row=tick_dict,
+                with_source=True,
             )
             strategy_name = "蚂蚁-突破买入"
             side_tag = "突破买"
             is_buy_order = True
         elif ev_type == "best_buy_hit":
-            buy_px = po.resolve_buy_limit_price(
+            buy_px, buy_src = po.resolve_buy_limit_price(
                 code,
                 last_price=last_px,
                 trigger_price=trig,
                 tick_row=tick_dict,
+                with_source=True,
             )
             strategy_name = "蚂蚁-弹性买入"
             side_tag = "弹性买"
             is_buy_order = True
         elif ev_type == "cage_buy_hit":
-            buy_px = po.resolve_buy_limit_price(
+            buy_px, buy_src = po.resolve_buy_limit_price(
                 code,
                 last_price=last_px,
                 trigger_price=trig,
                 tick_row=tick_dict,
+                with_source=True,
             )
             strategy_name = "蚂蚁-笼子买入"
             side_tag = "笼子买"
             is_buy_order = True
         elif ev_type == "grid_buy_hit":
-            buy_px = po.resolve_buy_limit_price(
+            buy_px, buy_src = po.resolve_buy_limit_price(
                 code,
                 last_price=last_px,
                 trigger_price=trig,
                 tick_row=tick_dict,
+                with_source=True,
             )
             strategy_name = "蚂蚁-网格买入"
             side_tag = "网格买"
             is_buy_order = True
         else:
-            buy_px = po.resolve_buy_limit_price(
+            buy_px, buy_src = po.resolve_buy_limit_price(
                 code,
                 last_price=last_px,
                 trigger_price=trig,
                 tick_row=tick_dict,
+                with_source=True,
             )
             strategy_name = "蚂蚁-单点买入"
             side_tag = "单点买"
@@ -2999,6 +3006,7 @@ def _handle_order_events(ContextInfo, events, datas, quote_gate: bool = False) -
                 vol,
                 strategy_name=strategy_name,
                 user_order_id=uid,
+                price_source=buy_src,
             )
         record["task_id"] = tid
         record["event_type"] = ev_type

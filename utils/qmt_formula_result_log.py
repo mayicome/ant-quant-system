@@ -468,6 +468,7 @@ def _take_snap(payload: dict) -> None:
                 "order_sysid": str(row.get("id") or ""),
                 "order_time": str(row.get("tm") or ""),
                 "order_at": str(row.get("at") or ""),
+                "traded_time": str(row.get("tt") or ""),  # 成交时刻，与委托时间分离
             }
         )
     _RESULTS["positions"] = positions

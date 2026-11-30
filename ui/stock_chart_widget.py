@@ -9571,7 +9571,12 @@ class StockChartWidget(QWidget):
     def _elastic_best_buy_target_price_for_display(self, rule, cfg_dyn: int):
         """与规则检查里 best_buy 的反弹目标价一致（不含 confirm/cooldown），供价格-仓位图虚线对齐。"""
         trigger_price = float(rule.get("trigger_price", 0) or 0)
-        rise_percent = float(rule.get("rise_percent", 0.3) or 0)
+        # 显式 0 有效：缺失/None 才用默认，不能用 `or`（0 会被当没填）
+        _rp = rule.get("rise_percent", None)
+        try:
+            rise_percent = float(0.3 if _rp is None else _rp)
+        except (TypeError, ValueError):
+            rise_percent = 0.3
         if not rule.get("triggered", False):
             return None
         lp_raw = rule.get("lowest_price")
@@ -9589,8 +9594,17 @@ class StockChartWidget(QWidget):
             ) if trigger_price and lowest_price else 0.0
         except Exception:
             drop_from_trigger_pct = 0.0
-        rise_scale = float(rule.get("rise_scale") or 0.35)
-        max_rise = float(rule.get("max_rise_percent") or 4.0)
+        # 显式 0 有效：rise_scale/max_rise 为 0 是用户明确设置，不能被 `or` 换成默认
+        _rs = rule.get("rise_scale", None)
+        _mr = rule.get("max_rise_percent", None)
+        try:
+            rise_scale = float(0.35 if _rs is None else _rs)
+        except (TypeError, ValueError):
+            rise_scale = 0.35
+        try:
+            max_rise = float(4.0 if _mr is None else _mr)
+        except (TypeError, ValueError):
+            max_rise = 4.0
         if int(cfg_dyn) <= 0:
             eff_rise = rise_percent
         else:

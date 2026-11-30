@@ -167,6 +167,115 @@ def _bid1(tick_row: Optional[Dict[str, Any]]) -> float:
     return 0.0
 
 
+def _bid2(tick_row: Optional[Dict[str, Any]]) -> float:
+    """买二价。bidPrice 为多档列表时取第 2 档；无买二返回 0。"""
+    if not isinstance(tick_row, dict):
+        return 0.0
+    raw = tick_row.get("bidPrice")
+    try:
+        if isinstance(raw, (list, tuple)) and len(raw) >= 2:
+            v = float(raw[1])
+            return v if v > 0 else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+    return 0.0
+
+
+# 跌停价计算：QMT 全推 tick 不带 lowLimit，只能按昨收×(1-幅度)自己算。
+_SELL_LIMIT_CACHE = {}  # code6 -> (date_str, limit_down)
+
+
+def _sell_limit_ratio(stock_code: str, stock_name: str = "") -> float:
+    """涨跌停幅度（小数）。优先仓库 utils.limit_ratio，失败按代码前缀兜底。"""
+    try:
+        import sys as _sys
+        root = ""
+        try:
+            from ant_qmt_paths import PROJECT_ROOT
+
+            root = str(PROJECT_ROOT or "").strip()
+        except Exception:
+            pass
+        if root and root not in _sys.path:
+            _sys.path.insert(0, root)
+        from utils.limit_ratio import get_limit_ratio
+
+        return float(get_limit_ratio(stock_code, stock_name))
+    except Exception:
+        pass
+    c = str(stock_code or "").split(".")[0]
+    if c.startswith(("300", "301", "688", "689")):
+        return 0.20
+    if c.startswith(("8", "4", "920")):
+        return 0.30
+    return 0.10
+
+
+def _limit_down_price(stock_code: str, tick_row=None, stock_name: str = "") -> float:
+    """跌停价（A 股四舍五入）。昨收取 tick 的 lastClose/preClose。带当日缓存。"""
+    row = tick_row if isinstance(tick_row, dict) else {}
+    pc = 0.0
+    for key in ("lastClose", "preClose", "pre_close", "last_close", "prevClose"):
+        try:
+            v = float(row.get(key) or 0)
+        except (TypeError, ValueError):
+            v = 0.0
+        if v > 0:
+            pc = v
+            break
+    if pc <= 0:
+        return 0.0
+    c6 = str(stock_code or "").split(".")[0][:6]
+    try:
+        import datetime as _dt
+
+        day = _dt.date.today().isoformat()
+    except Exception:
+        day = ""
+    cached = _SELL_LIMIT_CACHE.get(c6)
+    if cached and cached[0] == day and cached[1] > 0:
+        return cached[1]
+    ratio = _sell_limit_ratio(stock_code, stock_name)
+    ld = _round_price(stock_code, pc * (1.0 - ratio))
+    if ld > 0:
+        _SELL_LIMIT_CACHE[c6] = (day, ld)
+    return ld
+
+
+_BUY_LIMIT_CACHE = {}  # code6 -> (date_str, limit_up)
+
+
+def _limit_up_price(stock_code: str, tick_row=None, stock_name: str = "") -> float:
+    """涨停价（A 股四舍五入）。昨收取 tick 的 lastClose/preClose。带当日缓存。"""
+    row = tick_row if isinstance(tick_row, dict) else {}
+    pc = 0.0
+    for key in ("lastClose", "preClose", "pre_close", "last_close", "prevClose"):
+        try:
+            v = float(row.get(key) or 0)
+        except (TypeError, ValueError):
+            v = 0.0
+        if v > 0:
+            pc = v
+            break
+    if pc <= 0:
+        return 0.0
+    c6 = str(stock_code or "").split(".")[0][:6]
+    try:
+        import datetime as _dt
+
+        day = _dt.date.today().isoformat()
+    except Exception:
+        day = ""
+    cached = _BUY_LIMIT_CACHE.get(c6)
+    if cached and cached[0] == day and cached[1] > 0:
+        return cached[1]
+    ratio = _sell_limit_ratio(stock_code, stock_name)
+    lu = _round_price(stock_code, pc * (1.0 + ratio))
+    if lu > 0:
+        _BUY_LIMIT_CACHE[c6] = (day, lu)
+    return lu
+
+
 def _exchange_of(stock_code: str) -> str:
     """根据代码后缀或数字前缀判断交易所：SH / SZ / BJ。"""
     c = str(stock_code or "").strip().upper()
@@ -214,19 +323,38 @@ def resolve_buy_limit_price(
     last_price: float = 0.0,
     trigger_price: float = 0.0,
     tick_row: Optional[Dict[str, Any]] = None,
-) -> float:
-    """买入限价：优先卖一+1跳，否则现价+1跳，否则触发价。"""
+    with_source: bool = False,
+):
+    """买入限价：优先卖一+1跳，否则现价+1跳，否则触发价；再套涨停上限。
+
+    涨停价按昨收×(1+幅度)本地算；任何候选高于涨停价一律钳到涨停价，避免废单。
+    with_source=True 时返回 (价格, 来源说明)，默认只返回价格（兼容旧调用）。
+    """
     tick = _min_tick(stock_code)
     ask = _ask1(tick_row)
     if ask > 0:
-        return _round_price(stock_code, ask + tick)
-    lp = float(last_price or 0)
-    if lp > 0:
-        return _round_price(stock_code, lp + tick)
-    trig = float(trigger_price or 0)
-    if trig > 0:
-        return _round_price(stock_code, trig)
-    return 0.0
+        px = _round_price(stock_code, ask + tick)
+        note = "卖一+1跳(ask=%g)" % ask
+    else:
+        lp = float(last_price or 0)
+        if lp > 0:
+            px = _round_price(stock_code, lp + tick)
+            note = "现价+1跳(last=%g)" % lp
+        else:
+            trig = float(trigger_price or 0)
+            if trig > 0:
+                px = _round_price(stock_code, trig)
+                note = "触发价(trig=%g)" % trig
+            else:
+                return (0.0, "无价可用") if with_source else 0.0
+
+    # 涨停上限：clamp 到涨停价，绝不挂高于涨停的非法价
+    lu = _limit_up_price(stock_code, tick_row)
+    if lu > 0 and px > lu + 1e-9:
+        px = _round_price(stock_code, lu)
+        note += "|涨停clamp(lu=%g)" % lu
+
+    return (px, note) if with_source else px
 
 
 def resolve_sell_limit_price(
@@ -236,24 +364,51 @@ def resolve_sell_limit_price(
     trigger_price: float = 0.0,
     tick_row: Optional[Dict[str, Any]] = None,
     allow_last_price_fallback: bool = True,
-) -> float:
-    """卖出限价：优先买一-1跳，否则现价-1跳，否则触发价。
+    with_source: bool = False,
+):
+    """卖出限价（贴买盘口径）：min(买二[带2跳闸门], 现价-2跳, 买一-1跳)，再套跌停下限。
 
-    allow_last_price_fallback=False 时禁止用事件旧现价/触发价静默减一分（闸期内）。
+    - 有买一：候选 = 买一-1跳 + 现价-2跳；买二仅在 (买一-买二)<=2跳 时纳入。
+    - 无买一：直接用现价-2跳（allow_last_price_fallback=False 时禁止）。
+    - 现价/触发价都没有：触发价兜底。
+    - 跌停价按昨收×(1-幅度)本地算；任何候选低于跌停价一律钳到跌停价，避免废单。
+    with_source=True 时返回 (价格, 来源说明)，默认只返回价格（兼容旧调用）。
     """
     tick = _min_tick(stock_code)
     bid = _bid1(tick_row)
-    if bid > 0:
-        return _round_price(stock_code, max(tick, bid - tick))
-    if not allow_last_price_fallback:
-        return 0.0
     lp = float(last_price or 0)
+    # 闸期内无买一：禁止用现价兜底，直接拒绝（必须在构建候选前判断）
+    if bid <= 0 and not allow_last_price_fallback:
+        return (0.0, "无买一且闸期禁兜底") if with_source else 0.0
+    candidates = []  # (价格, 来源标签)
+
+    if bid > 0:
+        candidates.append((_round_price(stock_code, max(tick, bid - tick)), "买一-1跳(bid=%g)" % bid))
+        bid2 = _bid2(tick_row)
+        if bid2 > 0 and (bid - bid2) <= 2 * tick + 1e-9:
+            candidates.append((_round_price(stock_code, max(tick, bid2)), "买二(bid2=%g)" % bid2))
     if lp > 0:
-        return _round_price(stock_code, max(tick, lp - tick))
-    trig = float(trigger_price or 0)
-    if trig > 0:
-        return _round_price(stock_code, trig)
-    return 0.0
+        candidates.append((_round_price(stock_code, max(tick, lp - 2 * tick)), "现价-2跳(last=%g)" % lp))
+
+    if not candidates:
+        trig = float(trigger_price or 0)
+        if trig > 0:
+            return (_round_price(stock_code, trig), "触发价(trig=%g)" % trig) if with_source else _round_price(stock_code, trig)
+        return (0.0, "无价可用") if with_source else 0.0
+
+    # 取最小价；同价时按更保守的来源标签拼接，便于日志追溯
+    px, note = min(candidates, key=lambda x: x[0])
+    if len(candidates) > 1:
+        ties = [n for p, n in candidates if abs(p - px) < 1e-9]
+        note = "min[" + "+".join(ties) + "]"
+
+    # 跌停下限：clamp 到跌停价，绝不挂低于跌停的非法价
+    ld = _limit_down_price(stock_code, tick_row)
+    if ld > 0 and px < ld - 1e-9:
+        px = _round_price(stock_code, ld)
+        note += "|跌停clamp(ld=%g)" % ld
+
+    return (px, note) if with_source else px
 
 
 def _resolve_account_id(ContextInfo) -> str:
@@ -284,10 +439,12 @@ def place_limit_buy(
     strategy_name: str = "蚂蚁-单点买入",
     user_order_id: str = "",
     quick_trade: int = 1,
+    price_source: str = "",
 ) -> Tuple[bool, str, Dict[str, Any]]:
     """
     限价买入。返回 (ok, reason, record)。
     ok=True 表示已调用 passorder（不代表一定成交）。
+    price_source 仅用于日志与记录，标注委托价来源（如 卖一+1跳）。
     """
     code = str(stock_code or "").strip().upper()
     px = _round_price(code, float(price or 0))
@@ -303,6 +460,8 @@ def place_limit_buy(
         "status": "error",
         "msg": "",
     }
+    if price_source:
+        record["price_source"] = str(price_source)
     if not code or px <= 0 or vol <= 0:
         record["msg"] = "bad_params"
         return False, record["msg"], record
@@ -349,8 +508,8 @@ def place_limit_buy(
         record["status"] = "submitted"
         record["msg"] = "passorder_called"
         print(
-            "[下单] 买入 %s px=%s vol=%s account=%s uid=%s"
-            % (code, px, vol, aid, user_order_id)
+            "[下单] 买入 %s px=%s vol=%s account=%s uid=%s src=%s"
+            % (code, px, vol, aid, user_order_id, price_source or "-")
         )
         return True, "ok", record
     except Exception as e:
@@ -368,10 +527,12 @@ def place_limit_sell(
     strategy_name: str = "蚂蚁-单点卖出",
     user_order_id: str = "",
     quick_trade: int = 1,
+    price_source: str = "",
 ) -> Tuple[bool, str, Dict[str, Any]]:
     """
     限价卖出。返回 (ok, reason, record)。
     ok=True 表示已调用 passorder（不代表一定成交）。
+    price_source 仅用于日志与记录，标注委托价来源（如 买一-1跳）。
     """
     code = str(stock_code or "").strip().upper()
     px = _round_price(code, float(price or 0))
@@ -387,6 +548,8 @@ def place_limit_sell(
         "status": "error",
         "msg": "",
     }
+    if price_source:
+        record["price_source"] = str(price_source)
     if not code or px <= 0 or vol <= 0:
         record["msg"] = "bad_params"
         return False, record["msg"], record
@@ -430,8 +593,8 @@ def place_limit_sell(
         record["status"] = "submitted"
         record["msg"] = "passorder_called"
         print(
-            "[下单] 卖出 %s px=%s vol=%s account=%s uid=%s"
-            % (code, px, vol, aid, user_order_id)
+            "[下单] 卖出 %s px=%s vol=%s account=%s uid=%s src=%s"
+            % (code, px, vol, aid, user_order_id, price_source or "-")
         )
         return True, "ok", record
     except Exception as e:
