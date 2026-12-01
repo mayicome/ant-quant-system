@@ -22,6 +22,8 @@
 """
 from __future__ import annotations
 
+import json
+import os
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
@@ -47,9 +49,16 @@ def is_mz1_single_buy_strategy(
     name: Any = "",
     strategy_code: Any = "",
     params: Any = None,
+    engine: Any = None,
+    profile: Any = None,
 ) -> bool:
-    """是否为马总逻辑1「单点」买入策略。"""
+    """是否为马总逻辑1「单点」买入策略。engine 有值时不再看名字。"""
     _ = params
+    from utils.strategy_engine import ENGINE_MZ1_BUY, PROFILE_MA_SINGLE, resolve_engine
+
+    eng, prof = resolve_engine(strategy_id=strategy_id, engine=engine, profile=profile)
+    if eng:
+        return eng == ENGINE_MZ1_BUY and prof == PROFILE_MA_SINGLE
     sid = str(strategy_id or "").strip()
     if sid == MZ1_SINGLE_STRATEGY_ID:
         return True
@@ -70,8 +79,15 @@ def is_mz1_elastic_buy_strategy(
     name: Any = "",
     strategy_code: Any = "",
     params: Any = None,
+    engine: Any = None,
+    profile: Any = None,
 ) -> bool:
-    """是否为马总逻辑1「弹性 / best_buy」买入策略（不含单点）。"""
+    """是否为马总逻辑1「弹性 / best_buy」买入策略（不含单点）。engine 有值时不再看名字。"""
+    from utils.strategy_engine import ENGINE_MZ1_BUY, PROFILE_MA_ELASTIC, resolve_engine
+
+    eng, prof = resolve_engine(strategy_id=strategy_id, engine=engine, profile=profile)
+    if eng:
+        return eng == ENGINE_MZ1_BUY and prof == PROFILE_MA_ELASTIC
     if is_mz1_single_buy_strategy(
         strategy_id=strategy_id, name=name, strategy_code=strategy_code, params=params
     ):
@@ -96,13 +112,19 @@ def is_mz1_buy_strategy(
     name: Any = "",
     strategy_code: Any = "",
     params: Any = None,
+    engine: Any = None,
+    profile: Any = None,
 ) -> bool:
-    """弹性版或单点版：股票池「检查」都可按各自 run() 的开盘前条件核对。"""
-    return is_mz1_single_buy_strategy(
-        strategy_id=strategy_id, name=name, strategy_code=strategy_code, params=params
-    ) or is_mz1_elastic_buy_strategy(
-        strategy_id=strategy_id, name=name, strategy_code=strategy_code, params=params
+    """弹性版或单点版：股票池「检查」都可按各自 run() 的开盘前条件核对。开盘买入不算。"""
+    kw = dict(
+        strategy_id=strategy_id,
+        name=name,
+        strategy_code=strategy_code,
+        params=params,
+        engine=engine,
+        profile=profile,
     )
+    return is_mz1_single_buy_strategy(**kw) or is_mz1_elastic_buy_strategy(**kw)
 
 
 def resolve_mz1_pool_check_variant(
@@ -112,13 +134,20 @@ def resolve_mz1_pool_check_variant(
     strategy_code: Any = "",
     params: Any = None,
     variant: Any = None,
+    engine: Any = None,
+    profile: Any = None,
 ) -> str:
-    """返回 'single' 或 'elastic'。显式 variant 优先；否则按策略 id/名称/代码判断。"""
+    """返回 'single' 或 'elastic'。显式 variant 优先；有 engine 时按 profile。"""
     raw = str(variant or "").strip().lower()
     if raw in ("single", "elastic"):
         return raw
     if is_mz1_single_buy_strategy(
-        strategy_id=strategy_id, name=name, strategy_code=strategy_code, params=params
+        strategy_id=strategy_id,
+        name=name,
+        strategy_code=strategy_code,
+        params=params,
+        engine=engine,
+        profile=profile,
     ):
         return "single"
     return "elastic"
@@ -157,58 +186,17 @@ def _code6(c: Any) -> str:
 
 
 def _next_td(d0: date) -> date:
-    """与 run()._next_td 相同：优先交易日历，否则跳过周末。"""
-    try:
-        from strategy_generator_app.trading_calendar import next_trading_day_after
+    """与 run() 相同，走 mz1_buy_gates.next_trading_day。"""
+    from utils.mz1_buy_gates import next_trading_day
 
-        nd = next_trading_day_after(d0)
-        if nd is not None:
-            return nd
-    except Exception:
-        pass
-    try:
-        from trading_calendar import next_trading_day_after as _n2
-
-        nd = _n2(d0)
-        if nd is not None:
-            return nd
-    except Exception:
-        pass
-    d = d0 + timedelta(days=1)
-    while d.weekday() >= 5:
-        d += timedelta(days=1)
-    return d
+    return next_trading_day(d0)
 
 
 def _nth_td(d0: date, n: int) -> date:
-    """与 run()._nth_td 相同：d0 为第 1 个交易日，返回第 n 个（含 d0）。"""
-    if n <= 1:
-        return d0
-    try:
-        from strategy_generator_app.trading_calendar import get_trading_dates_in_range_sorted
+    """与 run() 相同，走 mz1_buy_gates.nth_trading_day。"""
+    from utils.mz1_buy_gates import nth_trading_day
 
-        lst = get_trading_dates_in_range_sorted(d0, d0 + timedelta(days=400))
-        if lst and len(lst) >= n:
-            return lst[n - 1]
-    except Exception:
-        pass
-    try:
-        from trading_calendar import get_trading_dates_in_range_sorted as _g2
-
-        lst = _g2(d0, d0 + timedelta(days=400))
-        if lst and len(lst) >= n:
-            return lst[n - 1]
-    except Exception:
-        pass
-    d = d0
-    counted = 0
-    while counted < n:
-        if d.weekday() < 5:
-            counted += 1
-            if counted == n:
-                return d
-        d += timedelta(days=1)
-    return d
+    return nth_trading_day(d0, n)
 
 
 def resolve_trade_date(params: Optional[Dict[str, Any]] = None) -> date:
@@ -248,50 +236,93 @@ def merge_filled_leg_keys(
     return merged
 
 
+def drop_closed_filled_legs(
+    filled: Iterable[str],
+    *,
+    project_root: Optional[str] = None,
+    positions: Optional[Dict[str, Any]] = None,
+) -> Set[str]:
+    """剔除已平仓票的残留腿键，避免"检查"误报"已买过"。
+
+    已平仓判据（任一成立即剔除，均无证据则保留，保守防误放行）：
+    A. 账本 meta 里该代码卖出量 >= 买入量（有买有卖且已对冲完）；
+    B. 持仓快照里明确出现该代码且 volume < 100（系统已确认空仓）。
+    快照缺票 + 账本无卖出记录 → 保留（可能只是取不到持仓）。
+    """
+    out = set(str(x) for x in (filled or []) if x)
+    if not out:
+        return out
+
+    def _leg_c6(leg: str) -> str:
+        # 腿键 code:MA10 / code:MA20 / code:YYYYMMDD；先取冒号前代码
+        # （直接 _code6 整串会把 MA20 的 20 拼进去 -> 037720）
+        return _code6(str(leg).split(":", 1)[0])
+
+    # 判据 A：账本 meta 买卖对冲
+    closed_by_book: Set[str] = set()
+    if project_root:
+        try:
+            from utils.filled_legs import load_all
+
+            meta = (load_all(project_root) or {}).get("meta") or {}
+            buy_vol: Dict[str, int] = {}
+            sell_vol: Dict[str, int] = {}
+            for k, v in meta.items():
+                c6 = _leg_c6(k)
+                if not c6 or not isinstance(v, dict):
+                    continue
+                try:
+                    vol = int(v.get("volume") or 0)
+                except (TypeError, ValueError):
+                    vol = 0
+                side = str(v.get("side") or "")
+                if side == "buy":
+                    buy_vol[c6] = buy_vol.get(c6, 0) + vol
+                elif side == "sell":
+                    sell_vol[c6] = sell_vol.get(c6, 0) + vol
+            closed_by_book = {c for c, b in buy_vol.items() if b > 0 and sell_vol.get(c, 0) >= b}
+        except Exception:
+            pass
+
+    # 判据 B：持仓快照明确 volume<100
+    pos_map: Dict[str, int] = {}
+    if positions is None and project_root:
+        try:
+            rp = os.path.join(str(project_root), "data", "results.json")
+            with open(rp, "r", encoding="utf-8") as f:
+                positions = (json.load(f).get("positions") or {})
+        except Exception:
+            positions = None
+    for k, v in (positions or {}).items():
+        c6 = _code6(k)
+        if not c6:
+            continue
+        try:
+            vol = int(float(v.get("volume") or v.get("can_use_volume") or 0)) if isinstance(v, dict) else int(float(v or 0))
+        except (TypeError, ValueError):
+            vol = 0
+        pos_map[c6] = max(pos_map.get(c6, 0), vol)
+
+    drop: Set[str] = set()
+    for leg in out:
+        c6 = _leg_c6(leg)
+        if c6 in closed_by_book:
+            drop.add(leg)
+        elif c6 in pos_map and pos_map[c6] < 100:
+            drop.add(leg)
+    if drop:
+        out -= drop
+    return out
+
+
 def _entry_range_by_code(
     sel_map: Dict[str, Any],
     entry_window: int,
 ) -> Dict[str, Tuple[date, date]]:
-    """预计算每只股票入场窗口，算法与 run() 相同。"""
-    out: Dict[str, Tuple[date, date]] = {}
-    if not sel_map:
-        return out
-    try:
-        from strategy_generator_app.trading_calendar import get_trading_dates_in_range_sorted
-    except Exception:
-        try:
-            from trading_calendar import get_trading_dates_in_range_sorted
-        except Exception:
-            get_trading_dates_in_range_sorted = None
-    cal_list = None
-    if get_trading_dates_in_range_sorted is not None:
-        try:
-            parsed_dates = [_parse_d(v) for v in sel_map.values()]
-            parsed_dates = [d for d in parsed_dates if d is not None]
-            if parsed_dates:
-                dmin = min(parsed_dates)
-                dmax = max(parsed_dates)
-                cal_list = get_trading_dates_in_range_sorted(
-                    dmin, dmax + timedelta(days=400)
-                )
-        except Exception:
-            cal_list = None
-    for raw_k, raw_v in sel_map.items():
-        c6k = _code6(raw_k)
-        sd = _parse_d(raw_v)
-        if not c6k or sd is None:
-            continue
-        if cal_list:
-            after = [d for d in cal_list if d > sd]
-            if not after:
-                continue
-            start_d = after[0]
-            end_d = after[entry_window - 1] if len(after) >= entry_window else after[-1]
-        else:
-            start_d = _next_td(sd)
-            end_d = _nth_td(start_d, entry_window)
-        out[c6k] = (start_d, end_d)
-    return out
+    """预计算每只股票入场窗口，与 run() 共用 mz1_buy_gates.build_entry_ranges。"""
+    from utils.mz1_buy_gates import build_entry_ranges
+
+    return build_entry_ranges(sel_map or {}, entry_window, _code6)
 
 
 def _already_touched(
@@ -302,36 +333,10 @@ def _already_touched(
     ma_period: int,
     trade_d: date,
 ) -> Tuple[bool, Optional[date]]:
-    """与 run()._already_touched 相同，额外返回首次触达日便于标注。"""
-    if sel_d is None or start_d is None or end_d is None:
-        return False, None
-    try:
-        from utils.first_ma_touch import already_touched_ma_in_entry_window
+    """与 run() 共用 mz1_buy_gates.already_touched_ma。"""
+    from utils.mz1_buy_gates import already_touched_ma
 
-        hit, touch_d = already_touched_ma_in_entry_window(
-            c6,
-            selection_date=sel_d,
-            before_date=trade_d,
-            ma_period=int(ma_period),
-            entry_start=start_d,
-            entry_end=end_d,
-        )
-        return bool(hit), touch_d
-    except Exception:
-        try:
-            from first_ma_touch import already_touched_ma_in_entry_window as _fn  # type: ignore
-
-            hit, touch_d = _fn(
-                c6,
-                selection_date=sel_d,
-                before_date=trade_d,
-                ma_period=int(ma_period),
-                entry_start=start_d,
-                entry_end=end_d,
-            )
-            return bool(hit), touch_d
-        except Exception:
-            return False, None
+    return already_touched_ma(c6, sel_d, start_d, end_d, ma_period, trade_d)
 
 
 def _parse_ex_div_day(reason: Any) -> Optional[date]:
@@ -351,60 +356,22 @@ def _has_ex_div(
     *,
     variant: str = "elastic",
 ) -> Tuple[bool, Optional[date]]:
-    """弹性版用 has_ex_div_gap/find_ex_div_gap；单点版用 should_block_buy_ex_div。
+    """与对应 run() 共用除权判断。检查不拉行情，单点版 prices_row 不传。"""
+    from utils.mz1_buy_gates import (
+        elastic_ex_div_blocked,
+        ex_div_gap_date,
+        single_ex_div_block,
+    )
 
-    检查不拉行情，prices_row 不传，因此单点版第 2/3 条（行情昨收偏离、今开缺口）
-    在此不会触发，只使用与弹性版相同的日线开盘缺口判定。
-    """
     if str(variant or "").strip().lower() == "single":
-        try:
-            from utils.ex_div_gap import should_block_buy_ex_div
-        except Exception:
-            try:
-                from ex_div_gap import should_block_buy_ex_div  # type: ignore
-            except Exception:
-                should_block_buy_ex_div = None
-        if should_block_buy_ex_div is not None:
-            try:
-                blocked, reason = should_block_buy_ex_div(
-                    c6,
-                    stock_name=name,
-                    through_date=trade_d,
-                    lookback=lookback,
-                    prices_row=None,
-                )
-                return bool(blocked), _parse_ex_div_day(reason)
-            except Exception:
-                pass
-        # 回退到日线缺口，避免单点检查完全失效
-    try:
-        from utils.ex_div_gap import find_ex_div_gap, has_ex_div_gap
-    except Exception:
-        try:
-            from ex_div_gap import find_ex_div_gap, has_ex_div_gap  # type: ignore
-        except Exception:
-            return False, None
-    try:
-        hit, _gap, gap_d = find_ex_div_gap(
-            c6,
-            stock_name=name,
-            through_date=trade_d,
-            lookback=lookback,
+        blocked, _reason = single_ex_div_block(
+            c6, name, trade_d, lookback, prices_row=None
         )
-        return bool(hit), gap_d
-    except Exception:
-        try:
-            blocked = bool(
-                has_ex_div_gap(
-                    c6,
-                    stock_name=name,
-                    through_date=trade_d,
-                    lookback=lookback,
-                )
-            )
-            return blocked, None
-        except Exception:
-            return False, None
+    else:
+        blocked = elastic_ex_div_blocked(c6, name, trade_d, lookback)
+    if not blocked:
+        return False, None
+    return True, ex_div_gap_date(c6, name, trade_d, lookback)
 
 
 def _fmt_d(d: Optional[date]) -> str:
@@ -487,6 +454,8 @@ def check_mz1_pool_preopen(
     name: Any = "",
     strategy_code: Any = "",
     variant: Any = None,
+    engine: Any = None,
+    profile: Any = None,
 ) -> List[Dict[str, Any]]:
     """逐只、逐腿核对开盘前跳过条件。不拉盘中现价。
 
@@ -502,6 +471,8 @@ def check_mz1_pool_preopen(
         strategy_code=strategy_code,
         params=params,
         variant=variant,
+        engine=engine,
+        profile=profile,
     )
     specs = leg_specs_for_variant(variant)
     try:
@@ -532,11 +503,14 @@ def check_mz1_pool_preopen(
 
     if filled_keys is None:
         filled = merge_filled_leg_keys(params, project_root)
+        # 剔除已平仓票的残留腿键（快照明确 volume<100 且账本有卖出腿）
+        filled = drop_closed_filled_legs(filled, project_root=project_root)
     else:
         filled = set(str(x) for x in filled_keys if x)
 
     name_map = names or {}
     entry_range = _entry_range_by_code(sel_map, entry_window)
+    from utils.mz1_buy_gates import resolve_window
 
     rows: List[Dict[str, Any]] = []
     seen: Set[str] = set()
@@ -546,28 +520,15 @@ def check_mz1_pool_preopen(
             continue
         seen.add(c6)
         name = str(name_map.get(c6) or name_map.get(code) or "")
-        sel_d = _parse_d(sel_map.get(c6) or sel_map_raw.get(code))
-        win = entry_range.get(c6)
-        start_d: Optional[date] = None
-        end_d: Optional[date] = None
-        window_status = "no_sel"
-        window_skip = False
-        if win is None:
-            if sel_d is not None:
-                start_d = _next_td(sel_d)
-                end_d = _nth_td(start_d, entry_window)
-            # 与 run() 相同：算不出窗口且无选股日时不因窗口跳过
-        else:
-            start_d, end_d = win
-        if sel_d is not None and start_d is not None and end_d is not None:
-            if trade_d < start_d:
-                window_status = "not_started"
-                window_skip = True
-            elif trade_d > end_d:
-                window_status = "ended"
-                window_skip = True
-            else:
-                window_status = "open"
+        sel_d, start_d, end_d, window_status, window_skip = resolve_window(
+            c6,
+            code,
+            sel_map,
+            entry_range,
+            entry_window,
+            trade_d,
+            alt_map=sel_map_raw if isinstance(sel_map_raw, dict) else None,
+        )
 
         ex_hit, ex_d = _has_ex_div(
             c6, name, trade_d, ex_lookback, variant=variant

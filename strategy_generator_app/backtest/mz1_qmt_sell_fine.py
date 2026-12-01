@@ -209,7 +209,20 @@ def load_mz1_strategy_params(root: Optional[Path] = None) -> Dict[str, Any]:
     return dict(sp)
 
 
-def is_mz1_sell_strategy(strategy_id: str = "", name: str = "") -> bool:
+def _engine_of(strategy_id: str = "", engine: Any = None, profile: Any = None):
+    from utils.strategy_engine import resolve_engine
+
+    return resolve_engine(strategy_id=strategy_id, engine=engine, profile=profile)
+
+
+def is_mz1_sell_strategy(
+    strategy_id: str = "", name: str = "", engine: Any = None, profile: Any = None
+) -> bool:
+    from utils.strategy_engine import ENGINE_MZ1_SELL
+
+    eng, _prof = _engine_of(strategy_id, engine, profile)
+    if eng:
+        return eng == ENGINE_MZ1_SELL
     sid = (strategy_id or "").strip()
     if sid in STRATEGY_IDS_MZ1_SELL:
         return True
@@ -220,7 +233,14 @@ def is_mz1_sell_strategy(strategy_id: str = "", name: str = "") -> bool:
     return ("马总逻辑1" in n) and ("卖" in n)
 
 
-def is_intraday_next_day_sell_strategy(strategy_id: str = "", name: str = "") -> bool:
+def is_intraday_next_day_sell_strategy(
+    strategy_id: str = "", name: str = "", engine: Any = None, profile: Any = None
+) -> bool:
+    from utils.strategy_engine import ENGINE_INTRADAY_NEXT_DAY_SELL
+
+    eng, _prof = _engine_of(strategy_id, engine, profile)
+    if eng:
+        return eng == ENGINE_INTRADAY_NEXT_DAY_SELL
     sid = (strategy_id or "").strip()
     if sid in STRATEGY_IDS_INTRADAY_NEXT_DAY_SELL:
         return True
@@ -228,7 +248,14 @@ def is_intraday_next_day_sell_strategy(strategy_id: str = "", name: str = "") ->
     return ("盘中买入次日了结" in n) and (("卖" in n) or n.startswith("卖"))
 
 
-def is_intraday_surge_sell_strategy(strategy_id: str = "", name: str = "") -> bool:
+def is_intraday_surge_sell_strategy(
+    strategy_id: str = "", name: str = "", engine: Any = None, profile: Any = None
+) -> bool:
+    from utils.strategy_engine import ENGINE_INTRADAY_SURGE_SELL
+
+    eng, _prof = _engine_of(strategy_id, engine, profile)
+    if eng:
+        return eng == ENGINE_INTRADAY_SURGE_SELL
     sid = (strategy_id or "").strip()
     if sid in STRATEGY_IDS_INTRADAY_SURGE_SELL:
         return True
@@ -322,18 +349,20 @@ def parse_strategy_code_str_constants(strategy_code: str = "") -> Dict[str, str]
     return out
 
 
-def strategy_uses_strength_keep(strategy_code: str = "") -> bool:
-    """卖：开盘涨幅弹性半仓+近涨停弹性半仓+强势留半。
+def strategy_uses_strength_keep(
+    strategy_code: str = "",
+    strategy_id: str = "",
+    engine: Any = None,
+    profile: Any = None,
+) -> bool:
+    """强势留半只在策略 JSON 的 profile 写成 strength_keep 时打开。
 
-    run() 用 NAME_STRENGTH_CLEAR + UNCONDITIONAL_CLEAR_TRIGGER，不再挂涨停即清仓 / T 点。
-    文件里残留的 CLEAR_GAIN_* 只是旧解析兼容，不能当成还要挂那些清仓腿。
+    代码里残留的 NAME_STRENGTH_CLEAR / UNCONDITIONAL_CLEAR_TRIGGER 不再打开它。
     """
-    text = strategy_code or ""
-    if "NAME_STRENGTH_CLEAR" not in text or "UNCONDITIONAL_CLEAR_TRIGGER" not in text:
-        return False
-    if re.search(r'(?m)^\s*CLEAR_BRANCH_AT\s*=', text):
-        return False
-    return True
+    _ = strategy_code
+    from utils.strategy_engine import uses_strength_keep
+
+    return uses_strength_keep(strategy_id=strategy_id, engine=engine, profile=profile)
 
 
 def build_qmt_strategy_source(
@@ -502,7 +531,9 @@ def build_qmt_strategy_source(
     day1_clear_if_no_leg = bool(
         re.search(r"(?m)^\s*DAY1_CLEAR_IF_NO_LEG\s*=\s*True\b", strategy_code or "")
     )
-    strength_keep = variant == SELL_VARIANT_MZ1 and strategy_uses_strength_keep(strategy_code)
+    strength_keep = variant == SELL_VARIANT_MZ1 and strategy_uses_strength_keep(
+        strategy_code, strategy_id=strategy_id
+    )
     # 马总卖 fd561fb3 的清仓腿带 CLEAR_BRANCH_AT；5a1fa73f 没有。次日了结默认开。
     # 强势留半这只策略明确不挂 T 点，残留常量也不能打开封板。
     clear_branch_enabled = (not strength_keep) and (

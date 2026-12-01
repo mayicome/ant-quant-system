@@ -558,8 +558,21 @@ def _mz1_name_matches_ma_buy(name: str = "") -> bool:
     return ("马总逻辑1" in n) and ("MA10/20" in n or "MA10" in n) and ("买" in n)
 
 
-def is_mz1_single_buy_strategy(strategy_id: str = "", name: str = "") -> bool:
+def _engine_of(strategy_id: str = "", engine: Any = None, profile: Any = None):
+    from utils.strategy_engine import resolve_engine
+
+    return resolve_engine(strategy_id=strategy_id, engine=engine, profile=profile)
+
+
+def is_mz1_single_buy_strategy(
+    strategy_id: str = "", name: str = "", engine: Any = None, profile: Any = None
+) -> bool:
     """马总逻辑1 单点买入（single_buy：第一次最新价 <= 触发价即买）。"""
+    from utils.strategy_engine import ENGINE_MZ1_BUY, PROFILE_MA_SINGLE
+
+    eng, prof = _engine_of(strategy_id, engine, profile)
+    if eng:
+        return eng == ENGINE_MZ1_BUY and prof == PROFILE_MA_SINGLE
     sid = str(strategy_id or "").strip()
     if sid in STRATEGY_IDS_MZ1_SINGLE_BUY:
         return True
@@ -569,8 +582,15 @@ def is_mz1_single_buy_strategy(strategy_id: str = "", name: str = "") -> bool:
     return ("单点" in n) and _mz1_name_matches_ma_buy(n)
 
 
-def is_mz1_buy_strategy(strategy_id: str = "", name: str = "") -> bool:
+def is_mz1_buy_strategy(
+    strategy_id: str = "", name: str = "", engine: Any = None, profile: Any = None
+) -> bool:
     """马总逻辑1 弹性买入（best_buy / 破后从最低价反弹）。不含单点。"""
+    from utils.strategy_engine import ENGINE_MZ1_BUY, PROFILE_MA_ELASTIC
+
+    eng, prof = _engine_of(strategy_id, engine, profile)
+    if eng:
+        return eng == ENGINE_MZ1_BUY and prof == PROFILE_MA_ELASTIC
     sid = str(strategy_id or "").strip()
     if sid in STRATEGY_IDS_MZ1_SINGLE_BUY:
         return False
@@ -588,8 +608,19 @@ STRATEGY_IDS_MZ1_OPEN = (
 )
 
 
-def is_mz1_open_buy_strategy(strategy_id: str = "", name: str = "") -> bool:
+def is_mz1_open_buy_strategy(
+    strategy_id: str = "", name: str = "", engine: Any = None, profile: Any = None
+) -> bool:
     """开盘买入（best_buy 或 single_buy，触发基准=当日开盘价，非 MA10/MA20）。"""
+    from utils.strategy_engine import (
+        ENGINE_MZ1_BUY,
+        PROFILE_OPEN_ELASTIC,
+        PROFILE_OPEN_SINGLE,
+    )
+
+    eng, prof = _engine_of(strategy_id, engine, profile)
+    if eng:
+        return eng == ENGINE_MZ1_BUY and prof in (PROFILE_OPEN_ELASTIC, PROFILE_OPEN_SINGLE)
     sid = str(strategy_id or "").strip()
     if sid in STRATEGY_IDS_MZ1_OPEN:
         return True
@@ -602,12 +633,14 @@ def trigger_mode_for_strategy(strategy_id: str = "", name: str = "") -> str:
     return "open" if is_mz1_open_buy_strategy(strategy_id, name) else "ma"
 
 
-def is_mz1_qmt_buy_strategy(strategy_id: str = "", name: str = "") -> bool:
+def is_mz1_qmt_buy_strategy(
+    strategy_id: str = "", name: str = "", engine: Any = None, profile: Any = None
+) -> bool:
     """弹性、单点、开盘弹性均可走 QMT 细回测脚本生成 / 批量回测路径。"""
     return (
-        is_mz1_single_buy_strategy(strategy_id, name)
-        or is_mz1_buy_strategy(strategy_id, name)
-        or is_mz1_open_buy_strategy(strategy_id, name)
+        is_mz1_single_buy_strategy(strategy_id, name, engine, profile)
+        or is_mz1_buy_strategy(strategy_id, name, engine, profile)
+        or is_mz1_open_buy_strategy(strategy_id, name, engine, profile)
     )
 
 

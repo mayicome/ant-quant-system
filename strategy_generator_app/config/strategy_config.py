@@ -51,6 +51,9 @@ class StrategyConfig:
     strategy_code: str = ""  # 策略逻辑 Python 代码；非空时预览/生成任务时执行此代码得到意图列表
     # 定时生成策略：本地时间 ISO 格式字符串，如 "2026-04-23T09:25:00"；到点由主窗口串行触发「运行 + 生成任务」后清除
     scheduled_generate_at: Optional[str] = None
+    # 策略身份。认策略看这两个字段，不看名字里的「马总」「卖」。
+    engine: str = ""
+    profile: str = ""
 
     @staticmethod
     def new_default(name: str) -> "StrategyConfig":
@@ -166,8 +169,14 @@ def strategy_uses_positions(
     strategy_code: str,
     strategy_params: Optional[Dict[str, Any]] = None,
     strategy_name: str = "",
+    engine: str = "",
 ) -> bool:
     """策略 run() 是否依赖 params['positions']（持仓卖出等）；买入策略返回 False。"""
+    eng = str(engine or "").strip()
+    if eng == "mz1_buy":
+        return False
+    if eng in ("mz1_sell", "intraday_next_day_sell", "intraday_surge_sell"):
+        return True
     if strategy_name_looks_like_buy(strategy_name):
         return False
     code = strategy_code or ""
@@ -184,9 +193,13 @@ def strategy_uses_scheduled_clear(
     strategy_code: str,
     strategy_params: Optional[Dict[str, Any]] = None,
     strategy_name: str = "",
+    engine: str = "",
 ) -> bool:
     """策略 run() 是否会生成 scheduled_clear 规则（实盘/回测注入判定）。"""
-    if strategy_name_looks_like_buy(strategy_name):
+    eng = str(engine or "").strip()
+    if eng == "mz1_buy":
+        return False
+    if not eng and strategy_name_looks_like_buy(strategy_name):
         return False
     code = strategy_code or ""
     if re.search(r"""['"]rule_type['"]\s*:\s*['"]scheduled_clear['"]""", code):
@@ -433,6 +446,8 @@ def _strategy_config_from_file_data(data: Dict[str, Any], file_stem: str) -> Str
         strategy_params=filter_strategy_params(data.get("strategy_params")),
         strategy_code=data.get("strategy_code") or "",
         scheduled_generate_at=sched,
+        engine=str(data.get("engine") or "").strip(),
+        profile=str(data.get("profile") or "").strip(),
     )
 
 
@@ -490,6 +505,8 @@ def strategy_from_import_data(data: Dict[str, Any]) -> StrategyConfig:
         strategy_params=filter_strategy_params(raw_params),
         strategy_code=data.get("strategy_code") or "",
         scheduled_generate_at=None,
+        engine=str(data.get("engine") or "").strip(),
+        profile=str(data.get("profile") or "").strip(),
     )
 
 

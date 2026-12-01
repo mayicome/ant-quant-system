@@ -2007,7 +2007,8 @@ class StrategyGeneratorMainWindow(QMainWindow):
         pool_tab_layout.addWidget(
             QLabel(
                 "本策略股票池（勾选后可删）。列：选股日、入场进度（选股日T+1起第几天/运行交易日数）、"
-                "窗口状态、已执行分支（params._filled_legs + data/filled_legs.json + 当日任务已成交规则）。"
+                "窗口状态、已执行分支（params._filled_legs + data/filled_legs.json；这一列还会带上当日任务里已成交的规则名，只供查看）。"
+                "生成任务不把当日任务反推成已执行腿。"
                 "导入时：仅「进行中」保留原选股日；「已结束」「未开窗」改用新选股日并清除该票旧已执行分支。"
                 "「检查」按开盘前即可确定的跳过条件标注两腿是否还会挂；"
                 "出窗口/除权/两腿都已买过或已跌破的会勾选，未开窗只标注不勾选，不自动删池。"
@@ -3143,6 +3144,7 @@ class StrategyGeneratorMainWindow(QMainWindow):
             cfg.strategy_code or "",
             cfg.strategy_params,
             getattr(cfg, "name", "") or "",
+            getattr(cfg, "engine", "") or "",
         )
 
     def _refresh_pool_column_headers(self) -> None:
@@ -7513,7 +7515,10 @@ class StrategyGeneratorMainWindow(QMainWindow):
             root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
             self._apply_live_runtime_strategy_params(params, cfg)
             if strategy_uses_scheduled_clear(
-                cfg.strategy_code or "", cfg.strategy_params, getattr(cfg, "name", "") or ""
+                cfg.strategy_code or "",
+                cfg.strategy_params,
+                getattr(cfg, "name", "") or "",
+                getattr(cfg, "engine", "") or "",
             ):
                 _inject_code_sell_day_index(params, codes, root)
             # clip 强度：写入 prices，供策略按 Elig×8+RS 截断（≠导出行序）
@@ -7580,6 +7585,11 @@ class StrategyGeneratorMainWindow(QMainWindow):
                     self._append_run_log(
                         f"已注入实盘已执行腿 {len(disk_legs)} 条（data/filled_legs.json）"
                     )
+                self._append_run_log(
+                    "已执行腿来源：买入看 data/filled_legs.json；"
+                    "马总卖出再读 data/ma_zong1_sell_filled_legs.json。"
+                    "生成不从当日任务反推第三本账。"
+                )
             except Exception:
                 pass
 
@@ -7608,6 +7618,7 @@ class StrategyGeneratorMainWindow(QMainWindow):
                 cfg.strategy_code or "",
                 cfg.strategy_params,
                 getattr(cfg, "name", "") or "",
+                getattr(cfg, "engine", "") or "",
             )
             if needs_positions and ((not positions) or pos_count == 0):
                 if positions_debug_info:
