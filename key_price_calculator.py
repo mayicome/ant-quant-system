@@ -194,7 +194,11 @@ def _fetch_live_last_close(stock_code: str) -> float:
     variants = {code}
     if c6:
         variants.add(c6)
-        variants.add(f"{c6}.SH" if c6.startswith(("5", "6", "9")) else f"{c6}.SZ")
+        # 北交所 4/8/920 开头是 .BJ；920 是 9 开头，不能落进 SH
+        if c6.startswith(("4", "8", "920")):
+            variants.add(f"{c6}.BJ")
+        else:
+            variants.add(f"{c6}.SH" if c6.startswith(("5", "6", "9")) else f"{c6}.SZ")
 
     try:
         from utils.ant_rules_io_ext import default_paths, load_json

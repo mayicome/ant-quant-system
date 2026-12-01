@@ -114,6 +114,10 @@ def _code_with_suffix(code_6: str) -> str:
         return f"{code_6}.SH"
     if code_6.startswith(("0", "3")):
         return f"{code_6}.SZ"
+    # 北交所：4/8 开头（老代码段）+ 920 开头（新代码段）均为 .BJ
+    # 920 是 9 开头，不能落到最后的 SH 兜底（daily_cache 里是 920xxx.BJ.csv）
+    if code_6.startswith(("4", "8", "920")):
+        return f"{code_6}.BJ"
     return f"{code_6}.SH"
 
 
