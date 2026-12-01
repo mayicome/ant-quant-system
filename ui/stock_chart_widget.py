@@ -10987,6 +10987,27 @@ class StockChartWidget(QWidget):
                 # 如果没有找到，使用计算的方法作为后备
                 self.limit_up_price, self.limit_down_price = self.calculate_limit_prices(self.stock_code, self.prev_close_price)
             
+            # 盘中日线尚未含当日 K 时，计算器不给出今开/最高/最低。先记下图上已有的和最后一笔 tick。
+            kept_intraday = {}
+            for name, price in list(getattr(self, "key_points", None) or []):
+                if name not in ("今开盘", "今日最高", "今日最低"):
+                    continue
+                try:
+                    px = float(price)
+                except (TypeError, ValueError):
+                    continue
+                if px > 0 and not math.isnan(px) and not math.isinf(px):
+                    kept_intraday[name] = px
+            tick = getattr(self, "_last_tick_data", None)
+            if isinstance(tick, dict):
+                for name, fld in (("今开盘", "open"), ("今日最高", "high"), ("今日最低", "low")):
+                    try:
+                        px = float(tick.get(fld) or 0)
+                    except (TypeError, ValueError):
+                        px = 0.0
+                    if px > 0:
+                        kept_intraday[name] = px
+
             # 初始化关键价格点列表
             self.key_points = []
             
@@ -11015,6 +11036,20 @@ class StockChartWidget(QWidget):
                     overlay_intraday_on_key_points(self.key_points, self.stock_code)
             except Exception:
                 pass
+
+            present = {name for name, _ in self.key_points}
+            precision = self._get_price_precision()
+            restored = False
+            for name, px in kept_intraday.items():
+                if name in present:
+                    continue
+                self.key_points.append((name, round(float(px), precision)))
+                restored = True
+            if restored:
+                self.key_points.sort(
+                    key=lambda x: x[1] if isinstance(x[1], (int, float)) else float("-inf"),
+                    reverse=True,
+                )
             
             # 保存已计算的标志，避免重复计算
             self._key_points_calculated = True
@@ -11512,6 +11547,7 @@ class StockChartWidget(QWidget):
     
     def draw_price_position_chart(self):
         """绘制二维坐标图（X轴：价格，Y轴：交易量）"""
+        self._drawn_columns = self.current_columns
         self.price_position_ax.clear()
         self._clear_branch_blink_artists = []
         

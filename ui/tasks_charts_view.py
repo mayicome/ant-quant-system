@@ -1036,6 +1036,37 @@ class TasksChartsView(QWidget):
                 QTimer.singleShot(500, show_reload_paused_dialog)
         except Exception as e:
             self.logger.error(f"加载任务失败: {e}", exc_info=True)
+
+    @staticmethod
+    def _chart_needs_market_load(chart) -> bool:
+        """价格位置图不写 price_data。已算出昨收的图切列时不要再加载，否则会清掉今日高低。"""
+        if chart is None:
+            return False
+        try:
+            prev = float(getattr(chart, "prev_close_price", 0) or 0)
+        except (TypeError, ValueError):
+            prev = 0.0
+        if prev > 0 and getattr(chart, "_key_points_calculated", False):
+            return False
+        data = getattr(chart, "price_data", None)
+        return not (data and len(data) > 0)
+
+    @staticmethod
+    def _chart_label_mode_stale(chart, columns) -> bool:
+        """3/4 列不画标签，1/2 列要画。上次绘制的列数不同就需要重画。"""
+        if chart is None:
+            return False
+        try:
+            now_hide = int(columns or 1) >= 3
+        except (TypeError, ValueError):
+            now_hide = False
+        drawn = getattr(chart, "_drawn_columns", None)
+        if drawn is None:
+            return now_hide and bool(getattr(chart, "_key_points_calculated", False))
+        try:
+            return (int(drawn) >= 3) != now_hide
+        except (TypeError, ValueError):
+            return True
         
     def load_tasks(self):
         """加载所有任务并创建图表"""
@@ -1285,8 +1316,8 @@ class TasksChartsView(QWidget):
                     # 收集需要显示的容器
                     chart_containers_to_show.append((chart_container, chart))
                     
-                    # 检查图表是否已加载数据（如果price_data或time_data为空，说明还没加载）
-                    has_data = hasattr(chart, 'price_data') and chart.price_data and len(chart.price_data) > 0
+                    # price_data 在任务图上一直是空的，不能用来判断是否加载过
+                    needs_market_load = self._chart_needs_market_load(chart)
                     
                     # 更新列数设置
                     chart.current_columns = self.columns
@@ -1390,7 +1421,7 @@ class TasksChartsView(QWidget):
                             widget.setEnabled(current_idx < len(self.all_tasks) - 1 and current_idx >= 0)
                     
                     # 如果图表还没有加载数据，重新添加到待加载队列
-                    if not has_data:
+                    if needs_market_load:
                         self._pending_charts.append((chart, self.qmt_adapter))
                 else:
                     # 创建新的图表组件（只在单列时显示控件）
@@ -2473,12 +2504,16 @@ class TasksChartsView(QWidget):
                             chart.current_columns = self.columns
                             if hasattr(chart, 'set_controls_visible'):
                                 chart.set_controls_visible(self.columns == 1)
-                            # 切到 1 列，或 task/规则变更：布局完成后再异步重绘
-                            if rules_changed or (layout_changed and self.columns == 1):
+                            # 列数变了，或这张图上次是按另一种标签模式画的：异步重绘。
+                            # 3/4 列不显示标签；不能只改 current_columns，否则单列留下的文字还在。
+                            if (
+                                rules_changed
+                                or layout_changed
+                                or self._chart_label_mode_stale(chart, self.columns)
+                            ):
                                 charts_need_redraw.append(chart)
-                            # 检查图表是否已有数据，没有则加入待加载队列
-                            has_data = hasattr(chart, 'price_data') and chart.price_data and len(chart.price_data) > 0
-                            if not has_data:
+                            # 已有关键价的图不要再 load_market_data，否则切列会清掉今日高低
+                            if self._chart_needs_market_load(chart):
                                 charts_need_data.append((chart, self.qmt_adapter))
                         
                         # 更新 chart_widgets 引用
