@@ -19,9 +19,7 @@ CALLER_PREFIXES = ("ui/", "core/", "main.py")
 # 实现层：允许内部使用 subscribe_thread / QMTManager
 IMPL_PREFIXES = ("brokers/",)
 
-IGNORE_FILES = {
-    "ui/dialogs_backup.py",
-}
+IGNORE_FILES: set[str] = set()
 
 # 允许直连 xtquant 的调用方文件（元数据 / 日K / 独立功能）
 ALLOW_XTQUANT_CALLERS = {
