@@ -161,6 +161,7 @@ class BuyBatchResult:
     skipped_bad_vol: int = 0
     skipped_not_pick: int = 0
     only_picks: bool = False
+    no_pick_days: List[str] = field(default_factory=list)
     days_used: List[str] = field(default_factory=list)
     soft_yes: int = 0
     soft_no: int = 0
@@ -177,6 +178,14 @@ class BuyBatchResult:
         ]
         if self.only_picks:
             lines.append(f"只买打分推荐：是（按「买入建议=是」过滤，跳过非推荐 {self.skipped_not_pick} 行）")
+            if self.no_pick_days:
+                show = self.no_pick_days[:8]
+                more = "" if len(self.no_pick_days) <= 8 else f" …共{len(self.no_pick_days)}天"
+                lines.append(
+                    "⚠ 缺「买入建议」列（12/03 前的旧档，没有打分字段）已跳过："
+                    + ", ".join(show)
+                    + more
+                )
         else:
             lines.append("买入口径：全买（硬门槛落盘行全买，未按打分过滤）")
         if self.csv_path:
@@ -371,6 +380,12 @@ def run_batch_buy_backtest(
             result.missing_days.append(d.isoformat())
             result.notes.append(f"{d.isoformat()} 读CSV失败: {e}")
             continue
+        if only_picks:
+            cols = set(rows[0].keys()) if rows else set()
+            if "买入建议" not in cols and "buy_pick" not in cols:
+                # 旧档没打分列：不能当成「全不买」，单独记下来，避免看起来像当天没有票
+                result.no_pick_days.append(d.isoformat())
+                continue
         trades, sy, sn, sp, sv, snp = rows_to_buy_trades(
             rows,
             trade_date=d,

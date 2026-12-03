@@ -280,10 +280,18 @@ def _prepare_sell_quote_under_gate(
 
 NIGHT_RETRY_INTERVAL_SEC = 3.0
 NIGHT_PENDING_TIMEOUT_SEC = 90.0
-# 策略重新运行时 QMT 会先回放图表日线（约 3 秒）。这段时间 quickTrade=1 的委托会被丢掉。
+# 策略重新运行时 QMT 会先回放图表日线（通常约 3 秒，从第 0 根重放时更久）。
+# 回放期间 quickTrade=1 的委托会被 QMT 丢掉、2 会在历史价上真报出去，两个都不能用。
+# 所以：回放期间一律不报单，用 is_last_bar() 校准，回到最后一根 K 线再恢复。
 STARTUP_TASK_HOLD_SEC = 3.0
 _TASKS_HOLD_UNTIL = 0.0
 _TASKS_HOLD_NOTE = False
+# handlebar 里 is_last_bar()=False 即处于历史回放。夜间无新 K 线时 handlebar 可能不再触发，
+# 用「多久没收到 handlebar」兜底清标志，避免夜市单被永久挡住。
+REPLAY_STALE_SEC = 120.0
+_REPLAY_ACTIVE = False
+_LAST_HANDLEBAR_TS = 0.0
+_REPLAY_SKIP_NOTE_TS = 0.0
 _TRADE_DATES = None  # set of datetime.date，来自 QMT，不读本地日历文件
 _TRADE_DATES_LO = None
 _TRADE_DATES_HI = None
@@ -2064,7 +2072,7 @@ def _mark_deferred_cancel(tid, gi_raw, status, msg, sysid):
 def _flush_handlebar_cancels(ContextInfo):
     """只在 handlebar 里调 cancel()。run_time 和全推回调都不发。"""
     global _DEFERRED_CANCELS
-    if _startup_tasks_held():
+    if _tasks_held():
         return 0
     sent = 0
     try:
@@ -2193,17 +2201,58 @@ def _drop_stale_session(for_night=False):
     return True
 
 
+def _set_replay_state(in_replay: bool) -> None:
+    """handlebar 每根 K 线校准一次：is_last_bar()=False 表示还在回放历史。"""
+    global _REPLAY_ACTIVE, _LAST_HANDLEBAR_TS
+    _LAST_HANDLEBAR_TS = time.time()
+    in_replay = bool(in_replay)
+    if in_replay == bool(_REPLAY_ACTIVE):
+        return
+    _REPLAY_ACTIVE = in_replay
+    if in_replay:
+        print(
+            "[交易核心] 检测到历史回放(is_last_bar=False)：暂停报单，等最后一根K线",
+            flush=True,
+        )
+    else:
+        print("[交易核心] 回放结束(已到最后一根K线)：恢复报单", flush=True)
+
+
+def _replay_active() -> bool:
+    """是否仍在历史回放。handlebar 长时间没来（夜间）则清标志，放行夜市单。"""
+    global _REPLAY_ACTIVE
+    if not _REPLAY_ACTIVE:
+        return False
+    idle = time.time() - float(_LAST_HANDLEBAR_TS or 0)
+    if idle > float(REPLAY_STALE_SEC):
+        _REPLAY_ACTIVE = False
+        print(
+            "[交易核心] 回放标志超时清除(%.0fs 无handlebar)，恢复报单" % idle,
+            flush=True,
+        )
+        return False
+    return True
+
+
+def _tasks_held() -> bool:
+    """启动保护 + 历史回放：都不判触发、不报单。"""
+    return _startup_tasks_held() or _replay_active()
+
+
 def _live_quick_trade():
     """handlebar 里用 1：回放历史 K 线时 QMT 会丢掉，不会送出真实委托。
 
-    全推行情回调和 run_time 不在 handlebar 里。那里用 1 时 QMT 直接丢单且无回报，必须用 2。
+    全推行情回调、run_time 和 handlebar 回放都不在正常 handlebar 计时里。
+    回放期间这里也给 1（宁可被丢，不能按历史价真报），真正拦单在 _tasks_held()。
     """
-    return 1 if _IN_HANDLEBAR else 2
+    if _IN_HANDLEBAR or _replay_active():
+        return 1
+    return 2
 
 
 def _handle_order_events(ContextInfo, events, datas, quote_gate: bool = False, quick_trade=None) -> bool:
     """对 single_buy/sell 与真突破 tb_pass 调 passorder；返回是否写入了订单记录。"""
-    global _RESULTS
+    global _RESULTS, _REPLAY_SKIP_NOTE_TS
     night_only = bool(events) and all(
         str((ev or {}).get("type") or "") in ("night_buy_hit", "night_sell_hit")
         for ev in events
@@ -2211,6 +2260,16 @@ def _handle_order_events(ContextInfo, events, datas, quote_gate: bool = False, q
     if _drop_stale_session(for_night=night_only):
         return False
     if not events or _RESULTS is None:
+        return False
+    if _replay_active():
+        # 最后一道闸：任何没走 _tasks_held() 的新路径，回放期间也不许报单
+        now_ts = time.time()
+        if now_ts - float(_REPLAY_SKIP_NOTE_TS or 0) >= 5.0:
+            _REPLAY_SKIP_NOTE_TS = now_ts
+            print(
+                "[交易核心] 历史回放中，跳过 %d 条触发不下单" % len(events),
+                flush=True,
+            )
         return False
     if not _ORDERS_ENABLED:
         return False
@@ -3420,6 +3479,11 @@ def handlebar(ContextInfo):
     global _CONTEXT, _IN_HANDLEBAR
     _CONTEXT = ContextInfo
     _IN_HANDLEBAR = True
+    # is_last_bar()=False → 正在回放历史 K 线，期间一律不报单（见 _tasks_held）
+    try:
+        _set_replay_state(not bool(ContextInfo.is_last_bar()))
+    except Exception:
+        pass
     try:
         try:
             _flush_handlebar_cancels(ContextInfo)
@@ -3448,7 +3512,7 @@ def periodic_sync(ContextInfo):
 def _periodic_sync_body(ContextInfo):
     global _LAST_PERIODIC_TS, _RUNNER, _RESULTS
     now = time.time()
-    if _startup_tasks_held():
+    if _tasks_held():
         return
     if now - _LAST_PERIODIC_TS < float(RULES_RELOAD_INTERVAL_SEC) * 0.8:
         return
@@ -4073,8 +4137,8 @@ def _seed_snapshots_from_full_tick(codes: List[str]) -> bool:
             _LAST_SEED_LOG_TS = now_ts
             _LAST_SEED_LOG_KEY = log_key
     # 补种只写价时，若 tick 回调停掉就不会触发规则。把 full_tick 也送进 runner。
-    # 启动回放的前 3 秒只写价，不判触发。
-    if tick_datas and _RUNNER is not None and not _startup_tasks_held():
+    # 启动保护/历史回放期间只写价，不判触发。
+    if tick_datas and _RUNNER is not None and not _tasks_held():
         try:
             events = _RUNNER.on_quote_dict(tick_datas)
         except Exception as e:
@@ -4175,7 +4239,7 @@ def _on_tick_body(datas):
         if tick_time:
             _release_quote_fresh_gate_code(code, tick_time)
 
-    if _startup_tasks_held():
+    if _tasks_held():
         if price_changed:
             _flush_results_to_disk(force=False)
         return
@@ -4202,7 +4266,9 @@ def _on_tick_body(datas):
 
     order_changed = False
     try:
-        # 全推回调不在 handlebar 里，quickTrade=1 会被 QMT 丢掉
+        # 全推回调不在 handlebar 里，实盘必须显式 2（不能靠 _IN_HANDLEBAR 推断，
+        # 否则 handlebar 正在跑时会误降成 1 被丢单）。回放期间已在 _tasks_held/
+        # _handle_order_events 里提前拦掉，走不到这里。
         order_changed = _handle_order_events(_CONTEXT, events, datas, quick_trade=2)
     except Exception as e:
         print("[交易核心] 委托处理错误: %s: %s" % (type(e).__name__, e))

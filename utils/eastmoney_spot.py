@@ -148,15 +148,13 @@ def fetch_spot_quotes(codes: Iterable[str], timeout: float = 3.0) -> Dict[str, D
                     break
         if payload is not None:
             break
-    if not isinstance(payload, dict):
-        return {}
-    data = payload.get("data") or {}
+    # 东财全挂（payload 为空）时不能直接 return：下面还要用腾讯兜底，
+    # 否则被掐网时界面整片没有现价、9 字头也补不上。
+    data = payload.get("data") if isinstance(payload, dict) else None
     diff = data.get("diff") if isinstance(data, dict) else None
-    if not isinstance(diff, list):
-        return {}
     by_num = {code.split(".")[0]: code for code in wanted}
     out: Dict[str, Dict[str, float]] = {}
-    for row in diff:
+    for row in diff if isinstance(diff, list) else []:
         if not isinstance(row, dict):
             continue
         num = str(row.get("f12") or "").zfill(6)
@@ -174,8 +172,8 @@ def fetch_spot_quotes(codes: Iterable[str], timeout: float = 3.0) -> Dict[str, D
             "pre_close": _num(row.get("f18")),
             "name": str(row.get("f14") or "").strip(),
         }
-    # 东财两条路都没拿到（或只拿到一部分）时用腾讯补齐
-    missing = [c for c in wanted[: len(secids)] if c not in out]
+    # 东财一条都没拿到、或只拿到一部分时，腾讯补齐（东财全挂时这里就是全量再请求一次）
+    missing = [c for c in wanted if c not in out]
     if missing:
         try:
             out.update(_fetch_tencent(missing, timeout=max(float(timeout), 3.0)))

@@ -2629,6 +2629,16 @@ class StrategyGeneratorMainWindow(QMainWindow):
             "连续仿真持仓/资金。关闭则恢复旧行为：按选股日分档、每档独立账户回测。"
         )
         batch_opts_row.addWidget(self.backtest_batch_live_align_cb)
+        # 马总盘中买入回测：默认只买打分入选，跟实盘「打分Top2」同口径。
+        # 取消勾选 = 旧口径（硬门槛落盘行全买），用于对比。
+        self.backtest_batch_score_picks_cb = QCheckBox("马总盘中：只买打分入选")
+        self.backtest_batch_score_picks_cb.setChecked(True)
+        self.backtest_batch_score_picks_cb.setToolTip(
+            "勾选：只买落盘候选表里「买入建议=是」的行——按 data\\buy_score_config.json\n"
+            "的合格线(60)与每日上限(2)选出，与实盘策略同口径。\n"
+            "取消勾选：旧口径，硬门槛落盘行全买（不按打分过滤），仅用于对比。"
+        )
+        batch_opts_row.addWidget(self.backtest_batch_score_picks_cb)
         batch_opts_row.addStretch()
         backtest_layout.addLayout(batch_opts_row)
         backtest_btn_row1 = QHBoxLayout()
@@ -10304,6 +10314,10 @@ class StrategyGeneratorMainWindow(QMainWindow):
             min_order = float(sp.get("min_order_amount") or 5000)
         except (TypeError, ValueError):
             min_order = 5000.0
+        only_picks = bool(
+            getattr(self, "backtest_batch_score_picks_cb", None)
+            and self.backtest_batch_score_picks_cb.isChecked()
+        )
 
         ok = QMessageBox.question(
             self,
@@ -10315,7 +10329,7 @@ class StrategyGeneratorMainWindow(QMainWindow):
                 "单股金额：%.0f；最低下单：%.0f\n\n"
                 "将读取 data\\ma_zong_intraday_candidates\\YYYY-MM-DD_HHMM.csv，\n"
                 "按「当时最新价 + 0.01」生成买入成交明细；\n"
-                "不按「满足全部软门槛」过滤（硬门槛落盘行全买）。\n"
+                "%s\n"
                 "本轮仅买入，不做卖出。"
             )
             % (
@@ -10325,6 +10339,9 @@ class StrategyGeneratorMainWindow(QMainWindow):
                 clock,
                 amount,
                 min_order,
+                "买入口径：只买打分入选（合格线/每日上限按 buy_score_config.json），与实盘一致。"
+                if only_picks
+                else "买入口径：硬门槛落盘行全买（不按打分过滤，仅用于对比）。",
             ),
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.Yes,
@@ -10346,6 +10363,7 @@ class StrategyGeneratorMainWindow(QMainWindow):
                 clock,
                 buy_amount=amount,
                 min_order=min_order,
+                only_picks=only_picks,
             )
             trades = list(result.trades or [])
             self._fill_backtest_trades_table(trades)
@@ -10355,9 +10373,14 @@ class StrategyGeneratorMainWindow(QMainWindow):
             except Exception:
                 pass
             msg = (
-                "【买：马总盘中-满足条件单点】批量买入回测完成\n"
+                "【马总盘中买入】批量回测完成（%s）\n"
                 "区间 %s ~ %s，档位 %s\n\n"
-                % (start_d.isoformat(), end_d.isoformat(), clock)
+                % (
+                    "只买打分入选" if only_picks else "硬门槛全买(对比口径)",
+                    start_d.isoformat(),
+                    end_d.isoformat(),
+                    clock,
+                )
                 + result.summary_text()
                 + "\n\n提示：可用「导出成交明细(CSV)…」另存；"
                 "已自动写入 history_data\\马总盘中策略\\ 下的买入明细。"
