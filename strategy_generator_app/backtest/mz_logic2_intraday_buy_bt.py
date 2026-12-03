@@ -159,6 +159,8 @@ class BuyBatchResult:
     missing_days: List[str] = field(default_factory=list)
     skipped_no_price: int = 0
     skipped_bad_vol: int = 0
+    skipped_not_pick: int = 0
+    only_picks: bool = False
     days_used: List[str] = field(default_factory=list)
     soft_yes: int = 0
     soft_no: int = 0
@@ -173,6 +175,10 @@ class BuyBatchResult:
             f"软门槛满足：{self.soft_yes} / 不满足仍买入：{self.soft_no}",
             f"跳过无价：{self.skipped_no_price}；金额不足1手：{self.skipped_bad_vol}",
         ]
+        if self.only_picks:
+            lines.append(f"只买打分推荐：是（按「买入建议=是」过滤，跳过非推荐 {self.skipped_not_pick} 行）")
+        else:
+            lines.append("买入口径：全买（硬门槛落盘行全买，未按打分过滤）")
         if self.csv_path:
             lines.append(f"成交明细：{self.csv_path}")
         if self.missing_days:
@@ -211,15 +217,24 @@ def rows_to_buy_trades(
     start_date: Optional[date] = None,
     end_date: Optional[date] = None,
     rule_name: str = RULE_NAME_BUY,
-) -> Tuple[List[dict], int, int, int, int]:
-    """返回 (trades, soft_yes, soft_no, skipped_no_price, skipped_bad_vol)。"""
+    only_picks: bool = False,
+) -> Tuple[List[dict], int, int, int, int, int]:
+    """返回 (trades, soft_yes, soft_no, skipped_no_price, skipped_bad_vol, skipped_not_pick)。
+
+    only_picks=True 时只买落盘表里「买入建议=是」的行（打分达标且当日前 N 名）。
+    """
     hhmm = normalize_clock_hhmm(clock_hhmm)
     t_hms = hhmm_to_hms(hhmm)
     sd = (start_date or trade_date).isoformat()
     ed = (end_date or trade_date).isoformat()
     trades: List[dict] = []
-    soft_yes = soft_no = skip_px = skip_vol = 0
+    soft_yes = soft_no = skip_px = skip_vol = skip_not_pick = 0
     for raw in rows:
+        if only_picks:
+            mark = str(_row_get(raw, "买入建议", "buy_pick") or "").strip()
+            if mark not in ("是", "True", "true", "1", "Y", "y"):
+                skip_not_pick += 1
+                continue
         code = _norm_code6(_row_get(raw, "股票代码", "代码", "code", "stock_code"))
         if not code:
             continue
@@ -274,7 +289,7 @@ def rows_to_buy_trades(
                 "满足全部软门槛": "是" if soft_ok else "否",
             }
         )
-    return trades, soft_yes, soft_no, skip_px, skip_vol
+    return trades, soft_yes, soft_no, skip_px, skip_vol, skip_not_pick
 
 
 def write_trades_csv(path: str, trades: Sequence[dict]) -> str:
@@ -334,12 +349,13 @@ def run_batch_buy_backtest(
     root: Optional[str] = None,
     out_csv: Optional[str] = None,
     auto_write_csv: bool = True,
+    only_picks: bool = False,
 ) -> BuyBatchResult:
     root = root or repo_root_from_here()
     hhmm = normalize_clock_hhmm(clock_hhmm)
     if not hhmm or len(hhmm) != 4:
         raise ValueError("策略生成时间无效，需如 14:50")
-    result = BuyBatchResult()
+    result = BuyBatchResult(only_picks=bool(only_picks))
     if hhmm not in DUMP_CLOCKS_HHMM:
         result.notes.append(
             f"提示：时钟 {hhmm[:2]}:{hhmm[2:]} 不在常用 dump_times={','.join(DUMP_CLOCKS_HHMM)}，仍按该档文件名查找。"
@@ -355,7 +371,7 @@ def run_batch_buy_backtest(
             result.missing_days.append(d.isoformat())
             result.notes.append(f"{d.isoformat()} 读CSV失败: {e}")
             continue
-        trades, sy, sn, sp, sv = rows_to_buy_trades(
+        trades, sy, sn, sp, sv, snp = rows_to_buy_trades(
             rows,
             trade_date=d,
             clock_hhmm=hhmm,
@@ -363,12 +379,15 @@ def run_batch_buy_backtest(
             min_order=min_order,
             start_date=start,
             end_date=end,
+            only_picks=only_picks,
         )
         result.trades.extend(trades)
         result.soft_yes += sy
         result.soft_no += sn
         result.skipped_no_price += sp
         result.skipped_bad_vol += sv
+        if snp:
+            result.skipped_not_pick += snp
         result.days_used.append(d.isoformat())
 
     result.trades.sort(key=lambda r: (r.get("date") or "", r.get("time") or "", r.get("code") or ""))

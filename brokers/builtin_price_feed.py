@@ -688,6 +688,36 @@ class BuiltinPricePoller(QObject):
         digits = "".join(ch for ch in text if ch.isdigit())
         return digits[-6:] if len(digits) >= 6 else digits
 
+    def _same_code_targets(self, stock_code: str) -> List[str]:
+        """同一只票在任务和图上可能挂着错误后缀（920592.SZ），现价要写到这些键上。"""
+        code6 = self._code6(stock_code)
+        found: List[str] = []
+        seen = set()
+
+        def add(raw) -> None:
+            text = str(raw or "").strip().upper()
+            if not text or text in seen:
+                return
+            if code6 and self._code6(text) != code6:
+                return
+            seen.add(text)
+            found.append(text)
+
+        add(stock_code)
+        tm = self.task_manager
+        for task in (getattr(tm, "tasks", None) or {}).values():
+            if isinstance(task, dict):
+                add(task.get("stock_code"))
+        view = self._charts_view()
+        if view is not None:
+            for mapping in (
+                getattr(view, "_chart_cache", None) or {},
+                getattr(view, "chart_widgets", None) or {},
+            ):
+                for key in mapping:
+                    add(key)
+        return found or [str(stock_code or "").strip().upper()]
+
     def _in_open_gain_halt_window(self, now: Optional[datetime] = None) -> bool:
         """交易日 9:15–15:00。开盘已经超过阈值也在这个窗口里停。"""
         now = now or datetime.now()
@@ -719,7 +749,7 @@ class BuiltinPricePoller(QObject):
         code6 = self._code6(code)
         keys = [code]
         if code6:
-            keys.extend(["%s.SH" % code6, "%s.SZ" % code6, code6])
+            keys.extend(["%s.SH" % code6, "%s.SZ" % code6, "%s.BJ" % code6, code6])
         cache = getattr(view, "_chart_cache", None) or {}
         widgets = getattr(view, "chart_widgets", None) or {}
         for key in keys:
@@ -945,33 +975,38 @@ class BuiltinPricePoller(QObject):
                 for k in ("open", "high", "low", "last_close")
             )
 
+            targets = self._same_code_targets(stock_code)
             if price_changed:
-                self._last_prices[stock_code] = price
+                for target in targets:
+                    self._last_prices[target] = price
                 changed_any = True
             if intraday_changed:
-                self._last_intraday[stock_code] = dict(intraday)
-
-            tm.latest_prices[stock_code] = price
-            if last_close > 0 and hasattr(tm, "update_pre_close_price"):
-                stored = float((getattr(tm, "pre_close_prices", {}) or {}).get(stock_code, 0) or 0)
-                if abs(stored - last_close) > 1e-9:
-                    try:
-                        tm.update_pre_close_price(stock_code, last_close)
-                    except Exception:
-                        pass
+                for target in targets:
+                    self._last_intraday[target] = dict(intraday)
 
             precision = SecurityTypeUtil.get_price_precision(stock_code)
             format_str = f".{precision}f"
-            tm.price_displays[stock_code] = f"{price:{format_str}}"
+            shown = f"{price:{format_str}}"
+            for target in targets:
+                tm.latest_prices[target] = price
+                tm.price_displays[target] = shown
+                if last_close > 0 and hasattr(tm, "update_pre_close_price"):
+                    stored = float((getattr(tm, "pre_close_prices", {}) or {}).get(target, 0) or 0)
+                    if abs(stored - last_close) > 1e-9:
+                        try:
+                            tm.update_pre_close_price(target, last_close)
+                        except Exception:
+                            pass
 
             if (price_changed or intraday_changed) and self.qmt_adapter is not None:
-                tick_data = self._build_tick_data(
-                    stock_code, price, tick_time, intraday=intraday
-                )
-                try:
-                    self.qmt_adapter.tick_data_signal.emit(tick_data)
-                except Exception:
-                    pass
+                for target in targets:
+                    tick_data = self._build_tick_data(
+                        target, price, tick_time, intraday=intraday
+                    )
+                    try:
+                        self.qmt_adapter.tick_data_signal.emit(tick_data)
+                    except Exception:
+                        pass
 
         self._apply_open_gain_halts(prices)
 

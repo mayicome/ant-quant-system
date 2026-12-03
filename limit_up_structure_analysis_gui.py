@@ -56,22 +56,19 @@ xtdata = None  # MiniQMT 已停用；封单走探针 ANTRES seal，勿 import xt
 
 
 def _to_full_stock_code(stock_code_6: str) -> str:
-    """把 6 位股票代码映射为 xtdata 常用的全代码（.SH/.SZ/.BJ）。"""
+    """把 6 位股票代码映射为 xtdata 常用的全代码（.SH/.SZ/.BJ）。
+
+    规则统一走 utils/stock_code：BJ(4/8/920) → SH(5/6/9) → SZ。
+    原兜底 `return s` 会让 5 开头 ETF、900 开头沪 B 返回无后缀代码，xtdata 取不到数。
+    """
     s = str(stock_code_6).strip()
     if "." in s:
         return s
     s = _zfill_6(s)
     if not s:
         return s
-    if s.startswith(("0", "1", "3")):
-        return f"{s}.SZ"
-    if s.startswith("6"):
-        return f"{s}.SH"
-    if s.startswith(("8", "4")):
-        return f"{s}.BJ"
-    if s.startswith("920"):
-        return f"{s}.BJ"
-    return s
+    from utils.stock_code import to_full_code
+    return to_full_code(s)
 
 
 def _extract_open_close_map(stock_df) -> Dict[str, Tuple[float, float, float, float]]:

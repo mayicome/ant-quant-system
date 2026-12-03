@@ -22,6 +22,12 @@ _TEMPLATE_PATH = Path(__file__).resolve().parent / "_mz1_qmt_sell_strategy_templ
 
 DEFAULT_TICK_DEPTH_CALENDAR_DAYS = 29
 RESULT_PREFIX = "ANT_MZ1_SELL_BT|"
+# 回测时点采样：只把各时点成交价走 RESULT_PREFIX 日志带出，QMT 侧不写任何文件。
+# 用于事后在外部复算「早盘闸门/分时分批」等卖出方案；置空 [] 即关闭。
+DEFAULT_TSAMPLE_TIMES = [
+    "09:35", "10:00", "10:30", "11:00", "11:30",
+    "13:00", "13:30", "14:00", "14:30", "14:50", "14:56",
+]
 
 # Guojin QMT userdata watch file (probe 探针 hot-reloads this path).
 # Model trading Forbidden FileIO on project dir; always write under userdata.
@@ -56,15 +62,20 @@ STRATEGY_IDS_INTRADAY_NEXT_DAY_SELL = (
 STRATEGY_IDS_INTRADAY_SURGE_SELL = (
     "strategy_33aa1c88",
 )
+STRATEGY_IDS_INTRADAY_FIXED_CLEAR_SELL = (
+    "strategy_9b4d2e71",
+)
 STRATEGY_IDS_QMT_SELL_FINE = (
     STRATEGY_IDS_MZ1_SELL
     + STRATEGY_IDS_INTRADAY_NEXT_DAY_SELL
     + STRATEGY_IDS_INTRADAY_SURGE_SELL
+    + STRATEGY_IDS_INTRADAY_FIXED_CLEAR_SELL
 )
 
 SELL_VARIANT_MZ1 = "mz1"
 SELL_VARIANT_INTRADAY_NEXT_DAY = "intraday_next_day"
 SELL_VARIANT_INTRADAY_SURGE = "intraday_surge"
+SELL_VARIANT_INTRADAY_FIXED_CLEAR = "intraday_fixed_clear"
 
 
 @dataclass
@@ -170,13 +181,9 @@ def clamp_selection_days(
 
 
 def _full_code(code6: str) -> str:
-    c = str(code6 or "").strip()
-    if "." in c:
-        return c.upper()
-    c = c.zfill(6) if c.isdigit() else c
-    if c.startswith(("5", "6", "9")):
-        return c + ".SH"
-    return c + ".SZ"
+    # 统一走 utils/stock_code：920 是北交所新代码段（9 开头），必须判 .BJ
+    from utils.stock_code import to_full_code
+    return to_full_code(code6)
 
 
 def _code6(code: str) -> str:
@@ -263,11 +270,28 @@ def is_intraday_surge_sell_strategy(
     return ("盘中买入冲高卖出" in n) and (("卖" in n) or n.startswith("卖"))
 
 
+def is_intraday_fixed_clear_sell_strategy(
+    strategy_id: str = "", name: str = "", engine: Any = None, profile: Any = None
+) -> bool:
+    from utils.strategy_engine import ENGINE_INTRADAY_FIXED_CLEAR_SELL
+
+    eng, _prof = _engine_of(strategy_id, engine, profile)
+    if eng:
+        return eng == ENGINE_INTRADAY_FIXED_CLEAR_SELL
+    sid = (strategy_id or "").strip()
+    if sid in STRATEGY_IDS_INTRADAY_FIXED_CLEAR_SELL:
+        return True
+    n = (name or "").strip()
+    return ("盘中买入次日固定清仓" in n) and (("卖" in n) or n.startswith("卖"))
+
+
 def is_qmt_sell_fine_strategy(strategy_id: str = "", name: str = "") -> bool:
-    """马总1卖 / 盘中买入次日了结 / 盘中买入冲高卖出：共用「生成卖出QMT细回测」入口。"""
+    """马总1卖 / 盘中买入次日了结 / 盘中买入冲高卖出 / 盘中买入次日固定清仓：共用「生成卖出QMT细回测」入口。"""
     if is_intraday_surge_sell_strategy(strategy_id, name):
         return True
     if is_intraday_next_day_sell_strategy(strategy_id, name):
+        return True
+    if is_intraday_fixed_clear_sell_strategy(strategy_id, name):
         return True
     if is_mz1_sell_strategy(strategy_id, name):
         return True
@@ -278,6 +302,8 @@ def is_qmt_sell_fine_strategy(strategy_id: str = "", name: str = "") -> bool:
 def sell_variant_for(strategy_id: str = "", name: str = "") -> str:
     if is_intraday_surge_sell_strategy(strategy_id, name):
         return SELL_VARIANT_INTRADAY_SURGE
+    if is_intraday_fixed_clear_sell_strategy(strategy_id, name):
+        return SELL_VARIANT_INTRADAY_FIXED_CLEAR
     if is_intraday_next_day_sell_strategy(strategy_id, name):
         return SELL_VARIANT_INTRADAY_NEXT_DAY
     return SELL_VARIANT_MZ1
@@ -449,9 +475,12 @@ def build_qmt_strategy_source(
         ui_n = 2
     if ui_n < 1:
         ui_n = 1
-    sp.setdefault("sell_hold_from_next_day", ui_n)
-    sp.setdefault("scheduled_clear_on_sell_day", ui_n + 1)
-    sp.setdefault("sell_hold_trading_days", ui_n + 1)
+    # 持有天数必须由界面值强制覆盖：params 里常残留旧的 engine_n（如界面改成1，
+    # params 仍是 scheduled_clear_on_sell_day=3/sell_hold_trading_days=3），
+    # setdefault 不覆盖旧值会让引擎读到旧的 hold_n，清仓晚一天。
+    sp["sell_hold_from_next_day"] = ui_n
+    sp["scheduled_clear_on_sell_day"] = ui_n + 1
+    sp["sell_hold_trading_days"] = ui_n + 1
     sp.setdefault("scheduled_clear_time", clear_t)
     sp.setdefault("from_t1", bool(from_t1))
     # 盘中次日了结 params 别名 → 模板统一字段
@@ -464,7 +493,12 @@ def build_qmt_strategy_source(
     variant = (sell_variant or "").strip()
     if not variant:
         variant = sell_variant_for(strategy_id, strategy_name)
-    if variant not in (SELL_VARIANT_MZ1, SELL_VARIANT_INTRADAY_NEXT_DAY, SELL_VARIANT_INTRADAY_SURGE):
+    if variant not in (
+        SELL_VARIANT_MZ1,
+        SELL_VARIANT_INTRADAY_NEXT_DAY,
+        SELL_VARIANT_INTRADAY_SURGE,
+        SELL_VARIANT_INTRADAY_FIXED_CLEAR,
+    ):
         variant = SELL_VARIANT_MZ1
     if variant == SELL_VARIANT_INTRADAY_NEXT_DAY:
         # 细回测以 strategy_code 常量为主（用户改 DROP_PERCENT_OPEN_PULL 必须生效）；
@@ -504,6 +538,16 @@ def build_qmt_strategy_source(
         sp.setdefault("surge_gain_4", 0.04)
         sp.setdefault("surge_gain_6", 0.06)
         sp.setdefault("surge_gain_8", 0.08)
+    elif variant == SELL_VARIANT_INTRADAY_FIXED_CLEAR:
+        # 固定时点无条件清仓：不挂「当前价回撤弹性」腿、不挂 T 点/涨幅清仓腿，
+        # 只保留 scheduled_clear_time 到点后全仓清掉（模板内 force=True）。
+        # 这样卖点唯一，便于和 A/B 做单变量对照。
+        sp["open_drop_percent"] = 999.0
+        sp["clear_gain_main"] = 0.0
+        sp["clear_gain_growth"] = 0.0
+        sp["clear_drop_percent_main"] = 0.0
+        sp["clear_drop_percent"] = 0.0
+        sp["scheduled_clear_mode"] = ""
     fb = {}
     for k, v in (first_buy_dates or {}).items():
         c6 = _code6(k)
@@ -613,6 +657,7 @@ def build_qmt_strategy_source(
         "open_rule_name": str(code_strs_all.get("open_rule_name") or ""),
         "lu_rule_name": str(code_strs_all.get("lu_rule_name") or ""),
         "no_new_high_days": int(sp.get("no_new_high_days") or 3),
+        "tsample_times": list(sp.get("tsample_times") or DEFAULT_TSAMPLE_TIMES),
     }
     cfg_json = json.dumps(cfg, ensure_ascii=False, indent=2)
     tmpl = _TEMPLATE_PATH.read_text(encoding="utf-8")
@@ -627,6 +672,8 @@ def default_out_dir(root: Optional[Path] = None, *, sell_variant: str = "") -> P
         d = root / "data" / "intraday_surge_qmt_sell_backtest"
     elif variant == SELL_VARIANT_INTRADAY_NEXT_DAY:
         d = root / "data" / "intraday_nextday_qmt_sell_backtest"
+    elif variant == SELL_VARIANT_INTRADAY_FIXED_CLEAR:
+        d = root / "data" / "intraday_fixedclear_qmt_sell_backtest"
     else:
         d = root / "data" / "mz1_qmt_sell_backtest"
     d.mkdir(parents=True, exist_ok=True)
@@ -636,7 +683,11 @@ def default_out_dir(root: Optional[Path] = None, *, sell_variant: str = "") -> P
 def history_sell_csv_dir(root: Optional[Path] = None, *, sell_variant: str = "") -> Path:
     """卖出明细 CSV 建议目录（与盘中买入明细同树）。"""
     root = root or ROOT
-    if (sell_variant or "").strip() in (SELL_VARIANT_INTRADAY_NEXT_DAY, SELL_VARIANT_INTRADAY_SURGE):
+    if (sell_variant or "").strip() in (
+        SELL_VARIANT_INTRADAY_NEXT_DAY,
+        SELL_VARIANT_INTRADAY_SURGE,
+        SELL_VARIANT_INTRADAY_FIXED_CLEAR,
+    ):
         d = root / "history_data" / "马总盘中策略"
     else:
         d = root / "history_data" / "增强选股回测"
@@ -689,6 +740,8 @@ def write_qmt_strategy_file(
         prefix = (
             "intraday_surge_qmt_sell_"
             if variant == SELL_VARIANT_INTRADAY_SURGE
+            else "intraday_fixedclear_qmt_sell_"
+            if variant == SELL_VARIANT_INTRADAY_FIXED_CLEAR
             else "intraday_nextday_qmt_sell_"
             if variant == SELL_VARIANT_INTRADAY_NEXT_DAY
             else "mz1_qmt_sell_"
@@ -934,6 +987,9 @@ def trades_to_backtest_rows(trades: List[dict]) -> List[dict]:
                     "QMT卖出细回测-盘中冲高卖出"
                     if str(t.get("variant") or "") == SELL_VARIANT_INTRADAY_SURGE
                     or str(t.get("rule") or "").startswith("盘中冲高卖出")
+                    else "QMT卖出细回测-盘中固定清仓"
+                    if str(t.get("variant") or "") == SELL_VARIANT_INTRADAY_FIXED_CLEAR
+                    or str(t.get("rule") or "").startswith("盘中固定清仓")
                     else "QMT卖出细回测-盘中次日了结"
                     if str(t.get("variant") or "") == SELL_VARIANT_INTRADAY_NEXT_DAY
                     or str(t.get("rule") or "").startswith("盘中次日了结")

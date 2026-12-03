@@ -16,6 +16,7 @@ DEFAULT_TIMEOUT: Tuple[float, float] = (1.5, 4.0)
 
 _INSTALLED = False
 _ORIG_GETADDRINFO = None
+_REAL_GETADDRINFO = socket.getaddrinfo
 
 
 def as_timeout(timeout) -> Tuple[float, float]:
@@ -29,7 +30,11 @@ def as_timeout(timeout) -> Tuple[float, float]:
 
 
 def _ipv4_only(host, port, family=0, type=0, proto=0, flags=0):
-    orig = _ORIG_GETADDRINFO or socket.getaddrinfo
+    # 必须拿到「真实的」getaddrinfo：嵌套 prefer_ipv4() 时 _ORIG 可能已被替换成
+    # _ipv4_only 自身，直接调用会无限递归（RecursionError）。
+    orig = _ORIG_GETADDRINFO
+    if orig is None or orig is _ipv4_only:
+        orig = _REAL_GETADDRINFO
     # Force AF_INET when caller asks for UNSPEC / 0
     fam = socket.AF_INET if family in (0, socket.AF_UNSPEC) else family
     return orig(host, port, fam, type, proto, flags)
@@ -57,7 +62,7 @@ def prefer_ipv4() -> Iterator[None]:
     Nested use is safe. If install_prefer_ipv4() already ran, this is a no-op
     (process already prefers IPv4).
     """
-    if _INSTALLED:
+    if _INSTALLED or socket.getaddrinfo is _ipv4_only:
         yield
         return
     global _ORIG_GETADDRINFO

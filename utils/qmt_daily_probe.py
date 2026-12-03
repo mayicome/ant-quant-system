@@ -113,12 +113,9 @@ def load_universe_codes(*, include_etf: bool = True, include_bj: bool = True) ->
             c6 = "".join(ch for ch in c if ch.isdigit())[-6:].zfill(6)
             if len(c6) != 6:
                 return
-            if c6.startswith(("5", "6", "9")):
-                c = c6 + ".SH"
-            elif c6.startswith(("0", "1", "2", "3")):
-                c = c6 + ".SZ"
-            else:
-                c = c6 + ".BJ"
+            from utils.stock_code import to_full_code
+
+            c = to_full_code(c6)
         if not include_bj and c.endswith(".BJ"):
             return
         if c in seen:

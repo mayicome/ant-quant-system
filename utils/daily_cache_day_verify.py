@@ -74,12 +74,9 @@ def _etf_stem_set() -> set:
             c6 = "".join(ch for ch in c if ch.isdigit())[-6:].zfill(6)
             if len(c6) != 6:
                 continue
-            if c6.startswith(("5", "6", "9")):
-                c = c6 + ".SH"
-            elif c6.startswith(("0", "1", "2", "3")):
-                c = c6 + ".SZ"
-            else:
-                c = c6 + ".BJ"
+            from utils.stock_code import to_full_code
+
+            c = to_full_code(c6)
         out.add(c.split("/")[-1])
     return out
 
@@ -307,6 +304,36 @@ def _format_code_list(codes: Sequence[str], *, limit: int = 400) -> str:
     return f"{shown} …（另有 {len(items) - limit} 只未列出，共 {len(items)}）"
 
 
+def _seal_manifest_after_verify(day_s: str, rep: DayCoverageReport, hard: Sequence[str]) -> None:
+    """检验/补洞后回写 manifest。
+
+    无论初扫有无空洞都要走：多日停牌的票 last<prev 被算 skipped_stale，
+    不计入 missing，所以「无空洞」不等于覆盖率达标。
+    判定与写入统一走公共函数，与 ingest/append 同一套 99% 口径。
+    """
+    try:
+        from utils.daily_cache_reader import seal_manifest_for_day
+
+        seal_res = seal_manifest_for_day(
+            day_s,
+            covered=rep.has_day,
+            miss=len(hard),
+            manifest_path=str(CACHE / "manifest.json"),
+        )
+        print(
+            "[日线检验] manifest 回写: covered=%d need=%d action=%s%s"
+            % (
+                seal_res.get("covered") or 0,
+                seal_res.get("need") or 0,
+                seal_res.get("action") or "-",
+                " (历史日,不回退)" if seal_res.get("skipped_rollback") else "",
+            ),
+            flush=True,
+        )
+    except Exception as e:
+        print("[日线检验] manifest 回写失败（忽略）: %s" % e, flush=True)
+
+
 def verify_and_repair_trade_day(
     day: date | str,
     *,
@@ -327,6 +354,9 @@ def verify_and_repair_trade_day(
 
     if rep.missing_count <= 0:
         detail = summarize_report(rep) + "（目标日覆盖完整）"
+        # 无「上一日有、目标日无」的空洞，不代表覆盖率达标：多日停牌票
+        # 被算 skipped_stale，仍可能 <99%，必须照样回写一次标记。
+        _seal_manifest_after_verify(day_s, rep, [])
         return True, detail, rep, None
 
     print(
@@ -360,6 +390,8 @@ def verify_and_repair_trade_day(
                 scanned_missing=scanned_missing,
                 gate_ok=ok,
             )
+        # 补洞后同样回写：覆盖率达标即封 completed，不靠人工干预。
+        _seal_manifest_after_verify(day_s, rep2, hard)
         return ok, detail, rep2, repair_res
 
     # 不补齐：有缺失即按容差判定；仍告警供人工审核
@@ -375,6 +407,7 @@ def verify_and_repair_trade_day(
             scanned_missing=scanned_missing,
             gate_ok=ok,
         )
+    _seal_manifest_after_verify(day_s, rep, scanned_missing)
     return ok, detail, rep, None
 
 

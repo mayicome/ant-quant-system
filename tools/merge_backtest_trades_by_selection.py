@@ -850,7 +850,12 @@ def _fetch_close_prices(codes_6: List[str], as_of: date) -> Tuple[Dict[str, Tupl
 
             def _full_code(code_6: str) -> str:
                 code_6 = (code_6 or "").strip().zfill(6)
-                return f"{code_6}.SH" if code_6.startswith("6") else f"{code_6}.SZ"
+                # 920 是北交所新代码段（9 开头），不能落到 SZ 兜底
+                if code_6.startswith(("4", "8", "920")):
+                    return f"{code_6}.BJ"
+                if code_6.startswith(("5", "6", "9")):
+                    return f"{code_6}.SH"
+                return f"{code_6}.SZ"
 
             full_codes = [_full_code(c) for c in missing]
             start_str = as_of.strftime("%Y%m%d")

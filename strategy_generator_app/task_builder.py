@@ -214,13 +214,18 @@ def _scheduled_clear_effective_date_str() -> str:
 
 
 def _full_stock_code(code_6: str) -> str:
-    """6 位代码转带后缀代码：60xxxx -> .SH，其余 -> .SZ"""
+    """6 位代码转带后缀全代码，统一走 utils.stock_code.to_full_code。
+
+    规则：5/6 -> SH，0/1/2/3 -> SZ，4/8/920 -> BJ，其余默认 SZ。
+    920 是北交所 2025 新代码段（9 开头），旧实现的「其余一律 .SZ」会写成
+    920xxx.SZ，导致 daily_cache 找不到 920xxx.BJ.csv、昨收与图形全空。
+    """
+    from utils.stock_code import to_full_code
+
     code_6 = (code_6 or "").strip()
     if len(code_6) < 6:
         code_6 = code_6.zfill(6)
-    if code_6.startswith("6"):
-        return f"{code_6}.SH"
-    return f"{code_6}.SZ"
+    return to_full_code(code_6, canonical=True)
 
 
 def _normalize_stock_code(stock_code: str) -> str:

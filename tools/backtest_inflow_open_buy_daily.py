@@ -96,10 +96,11 @@ def _normalize_frame(df: pd.DataFrame) -> pd.DataFrame:
 
 def _full_code(code6: str) -> str:
     c = str(code6).zfill(6)
+    # 920 是北交所新代码段（9 开头），先判 BJ，避免落进 5/6/9 的 SH 分支
+    if c.startswith(("4", "8", "920")):
+        return f"{c}.BJ"
     if c.startswith(("5", "6", "9")):
         return f"{c}.SH"
-    if c.startswith(("4", "8")):
-        return f"{c}.BJ"
     return f"{c}.SZ"
 
 

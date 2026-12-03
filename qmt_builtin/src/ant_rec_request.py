@@ -144,10 +144,11 @@ def _fetch_tick_df(code6, day, ContextInfo=None):
         return None
     full = code6
     if "." not in code6:
-        if code6.startswith(("5", "6", "9")):
-            full = code6 + ".SH"
-        elif code6.startswith(("4", "8")):
+        # 920 是北交所新代码段（9 开头），先判 BJ，避免落进 5/6/9 的 SH 分支
+        if code6.startswith(("4", "8", "920")):
             full = code6 + ".BJ"
+        elif code6.startswith(("5", "6", "9")):
+            full = code6 + ".SH"
         else:
             full = code6 + ".SZ"
     start = day + "093000"

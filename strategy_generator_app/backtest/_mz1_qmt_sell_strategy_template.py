@@ -95,7 +95,10 @@ def _full_from_c6(c6):
     c6 = _code6(c6)
     if not c6:
         return ""
-    if c6.startswith("6"):
+    # 920 是北交所新代码段（9 开头），不能落到最后的 SZ 兜底
+    if c6.startswith(("4", "8", "920")):
+        return c6 + ".BJ"
+    if c6.startswith(("5", "6", "9")):
         return c6 + ".SH"
     return c6 + ".SZ"
 
@@ -156,10 +159,11 @@ def _market_of(full_code):
         if suf in ("SH", "SZ", "BJ"):
             return suf
     c6 = _code6(s)
-    if c6.startswith("6"):
-        return "SH"
-    if c6.startswith(("4", "8")):
+    # 920 是北交所新代码段（9 开头），不能落到最后的 SZ 兜底
+    if c6.startswith(("4", "8", "920")):
         return "BJ"
+    if c6.startswith(("5", "6", "9")):
+        return "SH"
     return "SZ"
 
 
@@ -595,11 +599,22 @@ def _parse_hms(s):
         return None
 
 
+def _is_bse(c6):
+    """北交所：4/8 老代码段 + 920 新代码段（2025 起，9 开头）。"""
+    c6 = _code6(c6)
+    return bool(c6) and c6.startswith(("4", "8", "920"))
+
+
 def _is_growth_board(c6):
+    """非主板（创业板/科创/北交所）：决定用哪档策略阈值参数。
+
+    注意：这里只选「策略参数档位」，真正的涨跌停幅度由 _limit_ratio 决定。
+    920 必须归到非主板，否则会被当成主板 10% 档。
+    """
     c6 = _code6(c6)
     if not c6:
         return False
-    return c6.startswith("3") or c6.startswith("688") or c6.startswith("8") or c6.startswith("4")
+    return c6.startswith("3") or c6.startswith("688") or c6.startswith(("4", "8", "920"))
 
 
 def _mz1_leg_has_clear_branch(is_growth, thr_main, drop_main, thr_growth, drop_growth):
@@ -608,6 +623,9 @@ def _mz1_leg_has_clear_branch(is_growth, thr_main, drop_main, thr_growth, drop_g
     主板 CLEAR_GAIN_MAIN=0.10 且回落 0 → 涨停即清仓。
     非主板 CLEAR_GAIN_GROWTH=0.20 且回落 0。
     创业板/科创默认 13% + 回落 1.5% 不带 T 点，封住也不改开板突破卖。
+
+    这里的 0.10/0.20 是策略触发阈值参数，不是涨跌停幅度；北交所涨跌停为 30%
+    （见 _limit_ratio），但模板没有 30% 档策略参数，故仍沿用 growth 档。
     """
     if is_growth:
         return abs(float(thr_growth) - 0.20) < 1e-9 and float(drop_growth) <= 1e-12
@@ -615,6 +633,14 @@ def _mz1_leg_has_clear_branch(is_growth, thr_main, drop_main, thr_growth, drop_g
 
 
 def _limit_ratio(c6):
+    """涨跌停幅度：北交所 30% / 创业板·科创 20% / 主板 10%。
+
+    与 utils.limit_ratio.get_limit_ratio 及 launcher 小工具的
+    _limit_ratio_for_board 口径一致（4/8/920 → 0.30）。
+    用于涨停价/跌停价计算与涨停判定；策略阈值参数另见 _is_growth_board。
+    """
+    if _is_bse(c6):
+        return 0.30
     return 0.20 if _is_growth_board(c6) else 0.10
 
 
@@ -1666,6 +1692,18 @@ def iter_backtest(ContextInfo):
     if gen_sec is not None and (tick_load_from_sec is None or gen_sec < tick_load_from_sec):
         tick_load_from_sec = gen_sec
 
+    # 时点采样：CFG.tsample_times=["09:35","10:30",...]。只把各时点价格走
+    # ANT_MZ1_SELL_BT| 日志通道带出来，不写任何文件（QMT 侧禁止落盘）。
+    tsample_times = CFG.get("tsample_times") or []
+    if not isinstance(tsample_times, list):
+        tsample_times = []
+    _tsample_tgt = []
+    for _hm in tsample_times:
+        _s = _parse_hms(str(_hm))
+        if _s is not None:
+            _tsample_tgt.append((_s, str(_hm)))
+    _tsample_tgt.sort()
+
     try:
         open_gain_main = float(params.get("open_gain_main") if params.get("open_gain_main") is not None else 0.05)
     except Exception:
@@ -1880,6 +1918,7 @@ def iter_backtest(ContextInfo):
     trades = []
     skip_no_tick = 0
     filled_legs = set()  # LU10 whole window; OPEN50 keyed by day
+    _tsample_done = set()
 
     variant = str(CFG.get("sell_variant") or "mz1").strip() or "mz1"
     sel_map = CFG.get("selection_date_by_code") or {}
@@ -1889,7 +1928,8 @@ def iter_backtest(ContextInfo):
             sel_map = _sp_sel
     if not isinstance(sel_map, dict):
         sel_map = {}
-    is_ind = variant == "intraday_next_day"
+    is_fixed = variant == "intraday_fixed_clear"
+    is_ind = variant == "intraday_next_day" or is_fixed
     is_surge = variant == "intraday_surge"
 
     NAME_OPEN50 = "马总1卖-开盘涨幅弹性半仓"
@@ -1923,7 +1963,7 @@ def iter_backtest(ContextInfo):
         NAME_CLEAR_LU = "盘中次日了结-涨停即清仓"
         NAME_CLEAR_MAIN = "盘中次日了结-主板涨幅弹性清仓"
         NAME_CLEAR_GROWTH = "盘中次日了结-非主板涨幅弹性清仓"
-        sc_prefix = "盘中次日了结"
+        sc_prefix = "盘中固定清仓" if is_fixed else "盘中次日了结"
     else:
         NAME_CLEAR_LU = "马总1卖-涨停即清仓"
         NAME_CLEAR_MAIN = "马总1卖-主板涨幅弹性清仓"
@@ -2120,6 +2160,70 @@ def iter_backtest(ContextInfo):
                     % (c6, ymd, prev_src, prev_close, limit_up)
                 )
 
+            # 时点采样：一次遍历 tick，锁定各时点最后价、该时点前累计最高，走日志不写盘。
+            if _tsample_tgt:
+                _tkey = (c6, ymd)
+                if _tkey not in _tsample_done:
+                    _tsample_done.add(_tkey)
+                    try:
+                        _px_map = {}
+                        _mx_map = {}
+                        _i_tgt = 0
+                        _last_px = 0.0
+                        _run_max = 0.0
+                        _day_hi = 0.0
+                        _day_lo = 0.0
+                        for _t in ticks:
+                            _sec = int(_t[0])
+                            while _i_tgt < len(_tsample_tgt) and _sec > _tsample_tgt[_i_tgt][0]:
+                                _px_map[_tsample_tgt[_i_tgt][1]] = round(_last_px, 3)
+                                _mx_map[_tsample_tgt[_i_tgt][1]] = round(_run_max, 3)
+                                _i_tgt += 1
+                            try:
+                                _p = float(_t[2] or 0)
+                            except Exception:
+                                _p = 0.0
+                            if _p > 0:
+                                _last_px = _p
+                                if _p > _run_max:
+                                    _run_max = _p
+                                if _day_hi <= 0 or _p > _day_hi:
+                                    _day_hi = _p
+                                if _day_lo <= 0 or _p < _day_lo:
+                                    _day_lo = _p
+                            try:
+                                _h = float(_t[3] or 0)
+                            except Exception:
+                                _h = 0.0
+                            if _h > _run_max:
+                                _run_max = _h
+                            if _h > _day_hi:
+                                _day_hi = _h
+                            try:
+                                _l = float(_t[4] or 0)
+                            except Exception:
+                                _l = 0.0
+                            if _l > 0 and (_day_lo <= 0 or _l < _day_lo):
+                                _day_lo = _l
+                        while _i_tgt < len(_tsample_tgt):
+                            _px_map[_tsample_tgt[_i_tgt][1]] = round(_last_px, 3)
+                            _mx_map[_tsample_tgt[_i_tgt][1]] = round(_run_max, 3)
+                            _i_tgt += 1
+                        _emit("TSAMPLE", {
+                            "c": c6,
+                            "d": ymd,
+                            "pre": round(prev_close, 3),
+                            "cost": round(float(st.get("cost") or 0), 3),
+                            "hi": round(_day_hi, 3),
+                            "lo": round(_day_lo, 3),
+                            "lu": round(limit_up, 3),
+                            "vol": int(st.get("volume") or 0),
+                            "px": _px_map,
+                            "mx": _mx_map,
+                        })
+                    except Exception as _e:
+                        _log("TSAMPLE_ERR|%s|%s|%s" % (c6, ymd, _e))
+
             day_intents = []
             di = _sell_day_index(st, day_d, trading_days)
             post_expiry = bool(strength_keep and hold_n is not None and di > int(hold_n))
@@ -2218,7 +2322,8 @@ def iter_backtest(ContextInfo):
                         cur_px = float(open_by.get(ymd) or 0)
                     except Exception:
                         cur_px = 0.0
-                if leg_open_pull not in filled_legs and cur_px > 0 and avail >= 100:
+                # 固定时点清仓变体：不挂回撤弹性腿，唯一卖点就是 scheduled_clear_time
+                if (not is_fixed) and leg_open_pull not in filled_legs and cur_px > 0 and avail >= 100:
                     trig = round(float(cur_px) - float(tick_sz), prec)
                     if trig > 0:
                         trig = _clamp_px(trig, limit_down, limit_up if limit_up > 0 else trig)
@@ -2503,6 +2608,10 @@ def iter_backtest(ContextInfo):
             elif hold_n is not None and di == int(hold_n) and avail >= 100:
                 clear_px = round(float(limit_up) - float(tick_sz), prec) if limit_up > 0 else 0.0
                 force = clear_px <= 0
+                if is_fixed:
+                    # 固定时点清仓：不看涨停价，到点后 300 秒内第一笔现价全仓成交
+                    clear_px = 99999.0
+                    force = True
                 nm = "%s-第%d日%s" % (sc_prefix, ui_n, "无条件清仓" if force else "涨停外清仓")
                 if strength_keep and strength_uncond:
                     nm = "%s-第%d日" % (strength_clear_name, ui_n)

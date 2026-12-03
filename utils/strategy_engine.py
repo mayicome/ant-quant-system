@@ -14,6 +14,7 @@ ENGINE_MZ1_BUY = "mz1_buy"
 ENGINE_MZ1_SELL = "mz1_sell"
 ENGINE_INTRADAY_NEXT_DAY_SELL = "intraday_next_day_sell"
 ENGINE_INTRADAY_SURGE_SELL = "intraday_surge_sell"
+ENGINE_INTRADAY_FIXED_CLEAR_SELL = "intraday_fixed_clear_sell"
 
 PROFILE_MA_ELASTIC = "ma_elastic"
 PROFILE_MA_SINGLE = "ma_single"
@@ -34,6 +35,7 @@ _ID_FALLBACK = {
     "strategy_a3ba2d4c": (ENGINE_MZ1_SELL, ""),
     "strategy_c28a378b": (ENGINE_INTRADAY_NEXT_DAY_SELL, ""),
     "strategy_33aa1c88": (ENGINE_INTRADAY_SURGE_SELL, ""),
+    "strategy_9b4d2e71": (ENGINE_INTRADAY_FIXED_CLEAR_SELL, ""),
 }
 
 _FILE_CACHE: Dict[str, Tuple[float, str, str]] = {}

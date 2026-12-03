@@ -282,10 +282,46 @@ def flatten_hard_pass_row(
     out["MA20"] = extra.get("MA20")
     out["前十个交易日最高涨幅"] = extra.get("前十个交易日最高涨幅")
     out["前十个交易日最高涨幅日期"] = extra.get("前十个交易日最高涨幅日期")
+    # 打分原始输入（便于事后复盘核对；旧文件无此列）
+    out["今日最高价"] = extra.get("今日最高价")
+    out["涨停价"] = extra.get("涨停价")
+    out["涨停幅度%"] = extra.get("涨停幅度阈值")
     out["所属行业最高排名名称"] = extra.get("所属行业最高排名名称")
     out["所属行业最高排名名次"] = extra.get("所属行业最高排名名次")
     out["所属概念最高排名名称"] = extra.get("所属概念最高排名名称")
     out["所属概念最高排名名次"] = extra.get("所属概念最高排名名次")
+
+    # 买入打分（100 分制）：优先用 scan 算好的，缺失则现场补算
+    sc = row.get("buy_score_detail") if isinstance(row.get("buy_score_detail"), dict) else None
+    if not sc:
+        try:
+            from utils.ma_zong_buy_score import compute_score
+
+            sc = compute_score(extra, q)
+            row = dict(row)
+            row["buy_score"] = sc["total"]
+            row["buy_passed"] = sc["passed"]
+            row["buy_score_detail"] = sc
+        except Exception:
+            sc = None
+    if sc:
+        out["买入评分"] = sc.get("total", "")
+        out["评分_位置"] = sc.get("part_position", "")
+        out["评分_板块"] = sc.get("part_sector", "")
+        out["评分_形态"] = sc.get("part_shape", "")
+        out["评分_市值"] = sc.get("part_cap", "")
+        out["评分_合格"] = "是" if sc.get("passed") else "否"
+        out["距当日最高回落%"] = sc.get("pullback", "")
+    else:
+        out["买入评分"] = ""
+        out["评分_位置"] = ""
+        out["评分_板块"] = ""
+        out["评分_形态"] = ""
+        out["评分_市值"] = ""
+        out["评分_合格"] = ""
+        out["距当日最高回落%"] = ""
+    out["买入序位"] = row.get("买入序位", "")
+    out["买入建议"] = row.get("买入建议", "")
     return out
 
 
@@ -311,14 +347,37 @@ def flatten_scan_result(
                 dump_clock=dump_clock,
             )
         )
-    # 满足的排前，再按代码
+    # 按买入评分降序（分数相同的按代码），便于直接看「今天该买哪几只」
     out.sort(
         key=lambda r: (
+            -float(r.get("买入评分") or 0),
             0 if r.get("满足全部软门槛") == "是" else 1,
             str(r.get("股票代码") or ""),
         )
     )
+    # 宽表口径统一重新标记一次买入序位/建议（不依赖 scan 是否已排序）
+    _mark_picks_wide(out)
     return out
+
+
+def _mark_picks_wide(rows: List[Dict[str, Any]]) -> None:
+    """按「买入评分」给宽表行打序位与买入建议（原地修改）。"""
+    try:
+        from utils.ma_zong_buy_score import load_config
+
+        top_n = int((load_config() or {}).get("daily_max_buy") or 2)
+    except Exception:
+        top_n = 2
+    rank = 0
+    for r in rows:
+        r["买入序位"] = ""
+        r["买入建议"] = "否"
+        if r.get("评分_合格") != "是":
+            continue
+        rank += 1
+        r["买入序位"] = rank
+        if rank <= top_n:
+            r["买入建议"] = "是"
 
 
 CSV_COLUMNS: Sequence[str] = (
@@ -336,6 +395,15 @@ CSV_COLUMNS: Sequence[str] = (
     "软门槛摘要",
     "达标板块",
     "所属最高板块",
+    "买入评分",
+    "评分_合格",
+    "买入序位",
+    "买入建议",
+    "评分_位置",
+    "评分_板块",
+    "评分_形态",
+    "评分_市值",
+    "距当日最高回落%",
     "软_板块排名_值",
     "软_板块排名_满足",
     "软_板块排名_不满足原因",
@@ -355,6 +423,9 @@ CSV_COLUMNS: Sequence[str] = (
     "当时最新价",
     "MA5",
     "MA20",
+    "今日最高价",
+    "涨停价",
+    "涨停幅度%",
     "前十个交易日最高涨幅",
     "前十个交易日最高涨幅日期",
     "所属行业最高排名名称",
@@ -397,6 +468,7 @@ def write_candidate_files(
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
 
     payload = dict(meta or {})
+    picks = [r for r in rows if r.get("买入建议") == "是"]
     payload.update(
         {
             "as_of": as_of,
@@ -404,6 +476,13 @@ def write_candidate_files(
             "row_count": len(rows),
             "hard_pass": len(rows),
             "soft_pass": sum(1 for r in rows if r.get("满足全部软门槛") == "是"),
+            "score_pass": sum(1 for r in rows if r.get("评分_合格") == "是"),
+            "buy_picks": [
+                {"code": r.get("股票代码"), "name": r.get("股票名称"),
+                 "score": r.get("买入评分"), "seq": r.get("买入序位")}
+                for r in picks
+            ],
+            "max_score": max((float(r.get("买入评分") or 0) for r in rows), default=0),
             "csv": str(csv_path),
             "jsonl": str(jsonl_path),
             "written_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),

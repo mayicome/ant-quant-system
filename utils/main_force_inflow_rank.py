@@ -32,13 +32,10 @@ def _to_full_stock_code(code6: str) -> str:
         return ""
     if "." in str(code6):
         return str(code6).strip()
-    if c.startswith(("0", "1", "3")):
-        return f"{c}.SZ"
-    if c.startswith("6"):
-        return f"{c}.SH"
-    if c.startswith(("8", "4")) or c.startswith("920"):
-        return f"{c}.BJ"
-    return c
+    # 规则统一走 utils/stock_code：BJ(4/8/920) → SH(5/6/9) → SZ，
+    # 不再让 5 开头 ETF / 900 开头沪 B 返回无后缀代码
+    from utils.stock_code import to_full_code
+    return to_full_code(c)
 
 
 def parse_inflow_to_yuan(text: object) -> Optional[float]:

@@ -464,6 +464,8 @@ _RESULTS_PATH = ""
 _RULES_SIG = ""
 _TICK_COUNT = 0
 _CONTEXT = None
+_IN_HANDLEBAR = False
+_DEFERRED_CANCELS = []
 _SUBSCRIBED_CODES: List[str] = []
 _LAST_SEED_TS = 0.0
 _LAST_SEED_LOG_TS = 0.0
@@ -2018,6 +2020,91 @@ def _early_key_from_ev(tid: str, gi_raw) -> str:
     return str(tid)
 
 
+def _defer_early_cancel(item):
+    """全推回调里不调 cancel()。官方不给 quickTrade，效果等同 0，回调里常被丢掉。"""
+    tid = str(item.get("task_id") or "")
+    sysid = str(item.get("order_sysid") or "")
+    gi = item.get("grid_index")
+    for old in _DEFERRED_CANCELS:
+        if str(old.get("task_id") or "") != tid:
+            continue
+        if str(old.get("order_sysid") or "") != sysid:
+            continue
+        if old.get("grid_index") != gi:
+            continue
+        return
+    _DEFERRED_CANCELS.append(dict(item))
+
+
+def _mark_deferred_cancel(tid, gi_raw, status, msg, sysid):
+    if not isinstance(_RESULTS, dict):
+        return
+    for o in reversed(list(_RESULTS.get("orders") or [])):
+        if not isinstance(o, dict):
+            continue
+        if str(o.get("event_type") or "") != "early_cancel":
+            continue
+        if str(o.get("task_id") or "") != str(tid or ""):
+            continue
+        if str(o.get("status") or "") != "cancel_deferred":
+            continue
+        if gi_raw is not None:
+            try:
+                if int(o.get("grid_index")) != int(gi_raw):
+                    continue
+            except (TypeError, ValueError):
+                continue
+        o["status"] = status
+        o["msg"] = msg
+        if sysid:
+            o["order_sysid"] = sysid
+        return
+
+
+def _flush_handlebar_cancels(ContextInfo):
+    """只在 handlebar 里调 cancel()。run_time 和全推回调都不发。"""
+    global _DEFERRED_CANCELS
+    if _startup_tasks_held():
+        return 0
+    sent = 0
+    try:
+        import ant_cancel_request as _cancel_req
+
+        sent += int(_cancel_req.process_pending_cancels(ContextInfo) or 0)
+    except Exception as e:
+        print("[交易核心] 撤单请求错误: %s" % e)
+    if not _DEFERRED_CANCELS:
+        return sent
+    po = _get_passorder_mod()
+    if po is None:
+        return sent
+    pending = list(_DEFERRED_CANCELS)
+    _DEFERRED_CANCELS = []
+    for item in pending:
+        tid = str(item.get("task_id") or "")
+        gi_raw = item.get("grid_index")
+        tries = int(item.get("tries") or 0) + 1
+        sysid = str(item.get("order_sysid") or "") or _find_early_order_sysid(tid, gi_raw)
+        ok, reason, crec = False, "no_sysid", {}
+        if not sysid and tries < 8:
+            item["tries"] = tries
+            _DEFERRED_CANCELS.append(item)
+            continue
+        if sysid and hasattr(po, "cancel_order_sysid"):
+            ok, reason, crec = po.cancel_order_sysid(ContextInfo, sysid)
+        msg = str(reason or (crec or {}).get("msg") or "")
+        status = "cancel_sent" if ok else "error"
+        _mark_deferred_cancel(tid, gi_raw, status, msg, sysid)
+        code = str(item.get("stock_code") or "")
+        print(
+            "[交易核心] handlebar撤单 %s sysid=%s ok=%s msg=%s"
+            % (code, sysid or "-", ok, msg)
+        )
+        if ok:
+            sent += 1
+    return sent
+
+
 def _find_early_order_sysid(tid: str, gi_raw=None) -> str:
     """从 results.orders 找提前单的柜台合同号。"""
     if not isinstance(_RESULTS, dict):
@@ -2106,7 +2193,15 @@ def _drop_stale_session(for_night=False):
     return True
 
 
-def _handle_order_events(ContextInfo, events, datas, quote_gate: bool = False) -> bool:
+def _live_quick_trade():
+    """handlebar 里用 1：回放历史 K 线时 QMT 会丢掉，不会送出真实委托。
+
+    全推行情回调和 run_time 不在 handlebar 里。那里用 1 时 QMT 直接丢单且无回报，必须用 2。
+    """
+    return 1 if _IN_HANDLEBAR else 2
+
+
+def _handle_order_events(ContextInfo, events, datas, quote_gate: bool = False, quick_trade=None) -> bool:
     """对 single_buy/sell 与真突破 tb_pass 调 passorder；返回是否写入了订单记录。"""
     global _RESULTS
     night_only = bool(events) and all(
@@ -2123,6 +2218,12 @@ def _handle_order_events(ContextInfo, events, datas, quote_gate: bool = False) -
     if po is None:
         print("[交易核心] 缺少 passorder 模块")
         return False
+    try:
+        qt = int(_live_quick_trade() if quick_trade is None else quick_trade)
+    except (TypeError, ValueError):
+        qt = 1
+    if qt < 1:
+        qt = 1
     changed = False
     for ev in events:
         ev_type = str(ev.get("type") or "")
@@ -2277,6 +2378,7 @@ def _handle_order_events(ContextInfo, events, datas, quote_gate: bool = False) -
                     vol,
                     strategy_name="蚂蚁-夜市买入",
                     user_order_id=uid,
+                    quick_trade=qt,
                 )
                 side_tag = "夜市买"
             else:
@@ -2287,6 +2389,7 @@ def _handle_order_events(ContextInfo, events, datas, quote_gate: bool = False) -
                     vol,
                     strategy_name="蚂蚁-夜市卖出",
                     user_order_id=uid,
+                    quick_trade=qt,
                 )
                 side_tag = "夜市卖"
             record["task_id"] = tid
@@ -2388,6 +2491,7 @@ def _handle_order_events(ContextInfo, events, datas, quote_gate: bool = False) -
                     vol,
                     strategy_name="蚂蚁-提前买入",
                     user_order_id=uid,
+                    quick_trade=qt,
                 )
                 side_tag = "提前买"
             else:
@@ -2398,6 +2502,7 @@ def _handle_order_events(ContextInfo, events, datas, quote_gate: bool = False) -
                     vol,
                     strategy_name="蚂蚁-提前卖出",
                     user_order_id=uid,
+                    quick_trade=qt,
                 )
                 side_tag = "提前卖"
             record["task_id"] = tid
@@ -2434,15 +2539,28 @@ def _handle_order_events(ContextInfo, events, datas, quote_gate: bool = False) -
             from datetime import datetime as _dt
 
             sysid = _find_early_order_sysid(tid, gi_raw)
-            ok, reason, crec = False, "no_sysid", {}
-            if sysid and hasattr(po, "cancel_order_sysid"):
-                ok, reason, crec = po.cancel_order_sysid(ContextInfo, sysid)
+            # cancel() 不能带 quickTrade。全推回调里调用等同 quickTrade=0，常被丢掉。
+            if not _IN_HANDLEBAR:
+                _defer_early_cancel({
+                    "task_id": tid,
+                    "grid_index": gi_raw,
+                    "order_sysid": sysid,
+                    "stock_code": code,
+                    "tries": 0,
+                })
+                ok, reason, crec = False, "deferred_to_handlebar", {}
+                status = "cancel_deferred"
+            else:
+                ok, reason, crec = False, "no_sysid", {}
+                if sysid and hasattr(po, "cancel_order_sysid"):
+                    ok, reason, crec = po.cancel_order_sysid(ContextInfo, sysid)
+                status = "cancel_sent" if ok else "error"
             record = {
                 "stock_code": code,
                 "side": "cancel",
                 "price": float(trig or last_px or 0),
                 "volume": int(vol or 0),
-                "status": "cancel_sent" if ok else "error",
+                "status": status,
                 "msg": str(reason or crec.get("msg") or ""),
                 "strategy_name": "蚂蚁-提前撤单",
                 "task_id": tid,
@@ -2843,6 +2961,7 @@ def _handle_order_events(ContextInfo, events, datas, quote_gate: bool = False) -
                     strategy_name=strategy_name,
                     user_order_id=uid,
                     ref_price=float(last_px or trig or 0),
+                    quick_trade=qt,
                 )
             else:
                 sell_px, sell_src = po.resolve_sell_limit_price(
@@ -2876,6 +2995,7 @@ def _handle_order_events(ContextInfo, events, datas, quote_gate: bool = False) -
                     strategy_name=strategy_name,
                     user_order_id=uid,
                     price_source=sell_src,
+                    quick_trade=qt,
                 )
         elif ev_type == "tb_pass":
             buy_px, buy_src = po.resolve_buy_limit_price(
@@ -3007,6 +3127,7 @@ def _handle_order_events(ContextInfo, events, datas, quote_gate: bool = False) -
                 strategy_name=strategy_name,
                 user_order_id=uid,
                 price_source=buy_src,
+                quick_trade=qt,
             )
         record["task_id"] = tid
         record["event_type"] = ev_type
@@ -3296,15 +3417,22 @@ def init(ContextInfo):
 
 def handlebar(ContextInfo):
     """主线程：run_time 的补充（实盘下约每 3s 触发）。"""
-    global _CONTEXT
+    global _CONTEXT, _IN_HANDLEBAR
     _CONTEXT = ContextInfo
+    _IN_HANDLEBAR = True
     try:
+        try:
+            _flush_handlebar_cancels(ContextInfo)
+        except Exception as e:
+            print("[交易核心] handlebar撤单错误: %s" % e)
         periodic_sync(ContextInfo)
     except KeyboardInterrupt:
         # 模型交易手动停止会注入 KeyboardInterrupt；勿打印深栈
         return
     except Exception as e:
         print("[交易核心] handlebar 周期错误: %s" % e)
+    finally:
+        _IN_HANDLEBAR = False
 
 
 def periodic_sync(ContextInfo):
@@ -3367,16 +3495,6 @@ def _periodic_sync_body(ContextInfo):
     except Exception as e:
         print("[交易核心] 夜市轮询错误: %s" % e)
     _flush_results_to_disk(force=True)
-    try:
-        import ant_cancel_request as _cancel_req
-
-        n = _cancel_req.process_pending_cancels(ContextInfo)
-        if n:
-            _flush_results_to_disk(force=True)
-    except KeyboardInterrupt:
-        raise
-    except Exception as e:
-        print("[交易核心] 撤单请求错误: %s" % e)
 
     # seal structure: at most 1 per cycle; live-only still allowed inside module
     n_seal = 0
@@ -4084,7 +4202,8 @@ def _on_tick_body(datas):
 
     order_changed = False
     try:
-        order_changed = _handle_order_events(_CONTEXT, events, datas)
+        # 全推回调不在 handlebar 里，quickTrade=1 会被 QMT 丢掉
+        order_changed = _handle_order_events(_CONTEXT, events, datas, quick_trade=2)
     except Exception as e:
         print("[交易核心] 委托处理错误: %s: %s" % (type(e).__name__, e))
 

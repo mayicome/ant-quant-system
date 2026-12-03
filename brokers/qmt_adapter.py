@@ -1502,14 +1502,17 @@ class QMTManager(QThread):
                 )
                 return False
 
-            # 根据股票代码确定市场类型（支持 513xxx.SH 等 ETF 后缀）
+            # 根据股票代码确定市场类型（统一走 utils.stock_code.market_of）
+            from utils.stock_code import market_of
+
             market = xtconstant.SH_MARKET
             if stock_code:
-                code_u = str(stock_code).strip().upper()
-                bare = code_u.split(".")[0]
-                if code_u.endswith(".SZ") or bare.startswith(("0", "1", "2", "3")):
+                mkt = market_of(stock_code)
+                if mkt == "SZ":
                     market = xtconstant.SZ_MARKET
-                elif code_u.endswith((".SH", ".SS")) or bare.startswith(("5", "6", "9")):
+                elif mkt:
+                    # SH 与北交所 BJ：QMT xtconstant 无独立 BJ_MARKET，撤单沿用 SH_MARKET。
+                    # 旧实现把 9 开头（含 920）一律判 SH，这里按 6 位代码重归一，语义明确。
                     market = xtconstant.SH_MARKET
                 else:
                     self.logger.warning(f"无法确定股票{stock_code}的市场类型，默认使用上海市场")

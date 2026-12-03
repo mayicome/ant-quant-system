@@ -229,14 +229,9 @@ def tick_cache_file_ready(code_6: str, trade_date: TradeDateInput) -> bool:
 
 
 def full_stock_code(code_6: str) -> str:
-    c6 = norm_code6(code_6)
-    if c6.startswith("6"):
-        return f"{c6}.SH"
-    if c6.startswith(("0", "3")):
-        return f"{c6}.SZ"
-    if c6.startswith(("4", "8", "920")):
-        return f"{c6}.BJ"
-    return f"{c6}.SZ"
+    from utils.stock_code import to_full_code
+
+    return to_full_code(norm_code6(code_6), canonical=True)
 
 
 def _level_scalar(raw: Any, idx: int) -> float:

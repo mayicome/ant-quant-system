@@ -43,17 +43,12 @@ CONS_DIR = os.path.join(CACHE_DIR, "_cons")
 
 
 def _norm_stem(code6: str) -> Optional[str]:
+    # 统一走 utils/stock_code：920 是北交所新代码段（9 开头），必须判 .BJ
+    from utils.stock_code import to_full_code
     s = "".join(ch for ch in str(code6) if ch.isdigit())
     if len(s) < 6:
         return None
-    s = s[-6:]
-    if s.startswith(("6", "9")):
-        return f"{s}.SH"
-    if s.startswith(("0", "3")):
-        return f"{s}.SZ"
-    if s.startswith(("4", "8")):
-        return f"{s}.BJ"
-    return f"{s}.SZ"
+    return to_full_code(s[-6:])
 
 
 def _load_board_meta(kind: str) -> pd.DataFrame:

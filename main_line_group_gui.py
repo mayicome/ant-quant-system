@@ -132,13 +132,9 @@ class MainLineGroupDialog(QDialog):
         if not m:
             return ""
         d6 = m.group(1)
-        if d6.startswith(("6", "9")):
-            ex = "SH"
-        elif d6.startswith(("4", "8")):
-            ex = "BJ"
-        else:
-            ex = "SZ"
-        return f"{d6}.{ex}"
+        from utils.stock_code import to_full_code
+
+        return to_full_code(d6, canonical=True)
 
     @staticmethod
     def _to_voice_stock_code(code: object) -> str:

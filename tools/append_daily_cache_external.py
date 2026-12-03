@@ -204,20 +204,22 @@ def _one_overwrite(path: Path, day: str) -> str:
     return "fix:" + src
 
 
-def _update_manifest(day: str, ok: int, miss: int, source: str) -> None:
+def _update_manifest(day: str, ok: int, miss: int, source: str, base: int | None = None) -> None:
+    """封标记统一走公共函数；base 为本次 job 覆盖基数（already+targets）。"""
+    from utils.daily_cache_reader import seal_manifest_for_day
+
     if not MANIFEST.is_file():
         return
-    data = json.loads(MANIFEST.read_text(encoding="utf-8"))
-    data["sync_trade_date"] = day
-    data["status"] = "completed"
-    data["ok_count"] = ok
-    data["fail_count"] = miss
-    data["skip_count"] = 0
-    data["finished_at"] = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
-    data["trigger"] = "external_kline"
-    data["primary_source"] = source or "eastmoney"
-    data["primary_path"] = "eastmoney/tencent/ths+consensus_overwrite"
-    MANIFEST.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    seal_manifest_for_day(
+        day,
+        covered=int(ok),
+        miss=miss,
+        base=base,
+        trigger="external_kline",
+        primary_source=source or "eastmoney",
+        primary_path="eastmoney/tencent/ths+consensus_overwrite",
+        manifest_path=str(MANIFEST),
+    )
 
 
 def _pool_map(paths, fn, day: str, label: str, workers: int) -> Dict[str, int]:
@@ -333,11 +335,13 @@ def append_trade_day(day: str, prev: str, workers: int = 16) -> int:
 
     universe = len(already) + len(targets)
     covered = len(already) + ok
-    # 追加阶段已有 day 的也算覆盖；齐全门槛 99%
-    success = universe > 0 and covered >= int(universe * 0.99)
+    # 追加阶段已有 day 的也算覆盖；齐全门槛与 ingest/补洞统一走公共常量。
+    from utils.daily_cache_reader import COMPLETED_COVERAGE_RATIO
+
+    success = universe > 0 and covered >= int(universe * COMPLETED_COVERAGE_RATIO)
     if success:
         top = max(sources, key=sources.get) if sources else ""
-        _update_manifest(day, covered, miss, top)
+        _update_manifest(day, covered, miss, top, base=universe)
     print(
         "结果 新写=%d 已有校对覆盖=%d 拉不到=%d 源=%s"
         % (ok, fixed, miss, sources),

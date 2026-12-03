@@ -465,13 +465,9 @@ def format_tick_range_prompt(plan: TickRangePlan) -> str:
 
 
 def _full_code(code6: str) -> str:
-    c = str(code6 or "").strip()
-    if "." in c:
-        return c.upper()
-    c = c.zfill(6) if c.isdigit() else c
-    if c.startswith(("5", "6", "9")):
-        return c + ".SH"
-    return c + ".SZ"
+    # 统一走 utils/stock_code：920 是北交所新代码段（9 开头），必须判 .BJ
+    from utils.stock_code import to_full_code
+    return to_full_code(code6)
 
 
 def _code6(code: str) -> str:

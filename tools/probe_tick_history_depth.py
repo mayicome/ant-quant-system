@@ -64,10 +64,11 @@ def _full_code(code):
     if not digits:
         return ""
     c6 = digits.zfill(6)[:6]
+    # 920 是北交所新代码段（9 开头），先判 BJ，避免落进 5/6/9 的 SH 分支
+    if c6.startswith(("4", "8", "920")):
+        return c6 + ".BJ"
     if c6.startswith(("5", "6", "9")):
         return c6 + ".SH"
-    if c6.startswith(("4", "8")) or c6.startswith("920"):
-        return c6 + ".BJ"
     return c6 + ".SZ"
 
 

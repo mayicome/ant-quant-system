@@ -43,15 +43,169 @@ def full_daily_csv_path(stock_code: str, adjust: str | None = None) -> str:
     return os.path.join(full_dir_for(adjust), f"{full_code}.csv")
 
 
-def load_manifest() -> Dict[str, Any]:
-    if not os.path.isfile(MANIFEST_PATH):
+def load_manifest(path: str | None = None) -> Dict[str, Any]:
+    target = path or MANIFEST_PATH
+    if not os.path.isfile(target):
         return {}
     try:
-        with open(MANIFEST_PATH, "r", encoding="utf-8") as f:
+        with open(target, "r", encoding="utf-8") as f:
             data = json.load(f)
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
+
+
+def write_manifest(data: Dict[str, Any], path: str | None = None) -> bool:
+    target = path or MANIFEST_PATH
+    try:
+        os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+        with open(target, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        return True
+    except Exception:
+        logger.warning("write manifest failed: %s", target, exc_info=True)
+        return False
+
+
+# 日线齐全门槛：磁盘覆盖达到 universe_count 的这个比例才封 completed。
+COMPLETED_COVERAGE_RATIO = 0.99
+
+
+def count_codes_with_day(day: str, *, stocks_only: bool = True) -> int:
+    """数 daily_cache 里末行日期等于目标日的 CSV（默认排除 ETF）。"""
+    day = str(day or "")[:10]
+    if not day or not os.path.isdir(CACHE_DIR):
+        return 0
+    etf = set()
+    if stocks_only:
+        etf_path = os.path.join(_PROJECT_ROOT, "data", "etf_universe.json")
+        try:
+            with open(etf_path, "r", encoding="utf-8") as f:
+                etf_data = json.load(f)
+            for raw in etf_data.get("codes") or []:
+                c = str(raw or "").strip().upper()
+                if not c:
+                    continue
+                if "." not in c:
+                    c6 = "".join(ch for ch in c if ch.isdigit())[-6:].zfill(6)
+                    if len(c6) != 6:
+                        continue
+                    from utils.stock_code import to_full_code
+
+                    c = to_full_code(c6)
+                etf.add(c.split("/")[-1])
+        except Exception:
+            pass
+    n = 0
+    for name in os.listdir(CACHE_DIR):
+        if not name.lower().endswith(".csv"):
+            continue
+        stem = name[:-4].strip().upper()
+        if stocks_only and stem in etf:
+            continue
+        try:
+            with open(os.path.join(CACHE_DIR, name), "rb") as f:
+                f.seek(0, 2)
+                size = f.tell()
+                f.seek(max(0, size - 240))
+                tail = f.read().decode("utf-8", "replace").strip().splitlines()
+            if tail and tail[-1].split(",")[0][:10] == day:
+                n += 1
+        except OSError:
+            continue
+    return n
+
+
+def seal_manifest_for_day(
+    day: str,
+    *,
+    covered: Optional[int] = None,
+    miss: int = 0,
+    base: Optional[int] = None,
+    trigger: Optional[str] = None,
+    primary_source: Optional[str] = None,
+    primary_path: Optional[str] = None,
+    ratio: float = COMPLETED_COVERAGE_RATIO,
+    manifest_path: str | None = None,
+    write: bool = True,
+) -> Dict[str, Any]:
+    """统一的 99% 覆盖判定 + manifest 写入。
+
+    covered 为 None 时按磁盘末行统计；base 为 None 时用 manifest.universe_count。
+    trigger/source/path 为 None 时保留 manifest 原值，避免补洞覆盖掉 QMT 来源标记。
+    返回判定明细，调用方只管打日志，不再自己写 99% 逻辑。
+    """
+    day = str(day or "")[:10]
+    data = load_manifest(manifest_path)
+    if not data or not day:
+        return {"ok": False, "reason": "no_manifest_or_day", "day": day}
+
+    n_cov = int(covered) if covered is not None else count_codes_with_day(day)
+    if base is not None and int(base) > 0:
+        n_base = int(base)
+    else:
+        n_base = int(data.get("universe_count") or 0) or max(n_cov, 1)
+    n_base = max(1, n_base)
+    need = max(1, int(n_base * float(ratio)))
+    success = n_cov >= need
+
+    prev_sync = str(data.get("sync_trade_date") or "")[:10]
+    # 历史日一律不动 manifest：成功时不回退 sync_trade_date，失败时更不能
+    # 把已完成的当天标记改成 running（COS 只在 completed 时打包）。
+    if prev_sync and day < prev_sync:
+        return {
+            "ok": success,
+            "day": day,
+            "covered": n_cov,
+            "base": n_base,
+            "need": need,
+            "ratio": round(float(n_cov) / float(n_base), 4),
+            "status": data.get("status"),
+            "action": "skipped_rollback",
+            "skipped_rollback": True,
+            "written": False,
+        }
+
+    data["ok_count"] = n_cov
+    data["fail_count"] = int(miss or 0)
+    data["skip_count"] = 0
+    data["coverage_ok_ratio"] = round(float(n_cov) / float(n_base), 4)
+    if trigger is not None:
+        data["trigger"] = trigger
+    if primary_source is not None:
+        data["primary_source"] = primary_source
+    if primary_path is not None:
+        data["primary_path"] = primary_path
+
+    if success:
+        data["sync_trade_date"] = day
+        data["status"] = "completed"
+        data["finished_at"] = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+        action = "completed"
+    else:
+        # 同一天曾被误标 completed → 撤回；否则未到门槛保持 running。
+        if prev_sync == day and data.get("status") == "completed":
+            data.pop("finished_at", None)
+            action = "retracted"
+        else:
+            action = "running"
+        data["status"] = "running"
+        data["pending_trade_date"] = day
+
+    if write:
+        write_manifest(data, manifest_path)
+    return {
+        "ok": success,
+        "day": day,
+        "covered": n_cov,
+        "base": n_base,
+        "need": need,
+        "ratio": data["coverage_ok_ratio"],
+        "status": data["status"],
+        "action": action,
+        "written": bool(write),
+    }
 
 
 def get_sync_trade_date() -> Optional[date]:
@@ -65,15 +219,14 @@ def get_sync_trade_date() -> Optional[date]:
 
 
 def to_full_stock_code(stock_code: str) -> str:
-    code = str(stock_code or "").strip().upper()
-    if "." in code:
-        return code
-    # 6/5 开头：沪市 A 股 / 沪市 ETF·基金；8/4/920：北交所；其余默认深市
-    if code.startswith(("5", "6")):
-        return f"{code}.SH"
-    if code.startswith(("8", "4", "920")):
-        return f"{code}.BJ"
-    return f"{code}.SZ"
+    """全项目统一入口：委托 utils.stock_code.to_full_code。
+
+    canonical=True：即使输入带后缀也按 6 位代码重算，能纠正上游写错的
+    920xxx.SZ / 920xxx.SH，避免 daily_cache 找不到 920xxx.BJ.csv。
+    """
+    from utils.stock_code import to_full_code
+
+    return to_full_code(stock_code, canonical=True)
 
 
 def csv_path_for_code(stock_code: str, adjust: str | None = None) -> str:

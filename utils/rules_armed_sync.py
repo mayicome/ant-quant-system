@@ -27,17 +27,13 @@ def _trade_date_str() -> str:
 
 
 def _norm_code(raw: Any) -> str:
-    code = str(raw or "").strip().upper()
-    if not code:
-        return ""
-    if "." not in code and len(code) >= 6:
-        if code.startswith(("0", "1", "3")):
-            return f"{code}.SZ"
-        if code.startswith(("5", "6")):
-            return f"{code}.SH"
-        if code.startswith(("4", "8", "920")):
-            return f"{code}.BJ"
-    return code
+    """带后缀的全代码。已有后缀也按 6 位重算。
+
+    920 是北交所。任务里若写成 920592.SZ，QMT 按深市去订，现价回调对不上。
+    """
+    from utils.stock_code import to_full_code
+
+    return to_full_code(raw, canonical=True)
 
 
 def _parse_params(task: Dict[str, Any]) -> Dict[str, Any]:

@@ -968,6 +968,20 @@ class KeyPriceCalculator:
                                 error_msg += f"尝试 {suffix_code} 失败: {str(e)}\n"
                                 continue
             
+            # 自愈：上游若把 920 写成 .SZ/.SH，带后缀「直接使用」会取不到日线；
+            # 按 6 位代码重归一后缀再试一次（统一走 utils.stock_code）。
+            if (df is None or df.empty) and "." in stock_code:
+                from utils.stock_code import to_full_code
+
+                canonical = to_full_code(stock_code, canonical=True)
+                if canonical and canonical != str(stock_code).strip().upper():
+                    try:
+                        df = self._get_qmt_daily_data(canonical)
+                        if df is not None and not df.empty:
+                            self.logger.info(f"后缀纠正后取数成功: {stock_code} -> {canonical}")
+                    except Exception as e:
+                        error_msg += f"按规范代码 {canonical} 重试失败: {str(e)}\n"
+
             if df is None or df.empty:
                 raise Exception(f"无法获取股票 {stock_code} 的数据。尝试的错误信息：{error_msg}")
             
@@ -1054,7 +1068,9 @@ class KeyPriceCalculator:
                                 c6 = (stock_code or "").strip().replace(".", "")
                                 if len(c6) < 6:
                                     c6 = c6.zfill(6)
-                                fc = f"{c6}.SH" if c6.startswith("6") else f"{c6}.SZ"
+                                from utils.stock_code import to_full_code
+
+                                fc = to_full_code(c6, canonical=True)
                             tmap = xtdata.get_full_tick([fc])
                             if isinstance(tmap, dict) and fc in tmap:
                                 tk = tmap[fc]
@@ -1250,7 +1266,9 @@ class KeyPriceCalculator:
                                 c6 = (stock_code or "").strip().replace(".", "")
                                 if len(c6) < 6:
                                     c6 = c6.zfill(6)
-                                fc = f"{c6}.SH" if c6.startswith(("5", "6")) else f"{c6}.SZ"
+                                from utils.stock_code import to_full_code
+
+                                fc = to_full_code(c6, canonical=True)
                             tmap = xtdata.get_full_tick([fc])
                             tk = tmap.get(fc) if isinstance(tmap, dict) else None
                             if isinstance(tk, dict):

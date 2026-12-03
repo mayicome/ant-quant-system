@@ -623,6 +623,113 @@ def fills_for_ui() -> list:
     return rows
 
 
+# 主回调停掉、或报单因公式被摘掉而丢弃。心跳仍在，原来的心跳告警不会响。
+# 只认「蚂蚁量化规则」这一条。探针公式正常卸载也会写
+# “formula has been unrequested”，不能单凭这句报成丢单。
+_FATAL_POS: Dict[str, int] = {}
+_FATAL_LAST: Dict[str, float] = {}
+_FATAL_TITLES = {
+    "formula_dead": "【严重】蚂蚁量化规则主回调停了",
+    "order_dropped": "【严重】蚂蚁量化规则报单被丢弃",
+}
+
+
+def fatal_kind(line: str) -> str:
+    text = str(line or "")
+    if "蚂蚁量化规则" not in text:
+        return ""
+    if "doPassorderQuick skip" in text:
+        return "order_dropped"
+    if "can't pickle Boost.Python.function" in text or "run script failed" in text:
+        return "formula_dead"
+    return ""
+
+
+def _engine_log_path(now: Optional[datetime] = None) -> str:
+    now = now or datetime.now()
+    name = "XtClient_Formula_%s.log" % now.strftime("%Y%m%d")
+    return os.path.join(_install_root(), "userdata", "log", name)
+
+
+def _fatal_snippet(line: str) -> str:
+    text = str(line or "").strip()
+    idx = text.find("output = ")
+    if idx >= 0:
+        text = text[idx + len("output = ") :].strip()
+    if len(text) > 400:
+        text = text[:400]
+    return text
+
+
+def _push_fatal(kind: str, line: str) -> None:
+    now = time.time()
+    if now - float(_FATAL_LAST.get(kind) or 0) < 60.0:
+        return
+    _FATAL_LAST[kind] = now
+    title = _FATAL_TITLES.get(kind) or "【严重】蚂蚁量化规则故障"
+    snippet = _fatal_snippet(line)
+    if kind == "order_dropped":
+        body = (
+            "一笔委托已经调用 passorder，QMT 因为公式已被摘掉而丢弃，没有委托回报。\n\n"
+            "日志：\n%s\n\n"
+            "处理：在 QMT 模型交易里重新启动「蚂蚁量化规则」。重启前丢掉的单不会补报。"
+            % snippet
+        )
+    else:
+        body = (
+            "QMT 主回调这一拍失败，公式会被摘掉。\n"
+            "定时器和行情回调还会继续打心跳，看起来像还在运行，"
+            "但之后从行情回调发出的委托可能直接被丢掉，柜台没有记录。\n\n"
+            "日志：\n%s\n\n"
+            "处理：在 QMT 模型交易里重新启动「蚂蚁量化规则」。"
+            % snippet
+        )
+    try:
+        import logging
+
+        logging.getLogger("ant.qmt_fatal").warning("%s %s", title, snippet)
+    except Exception:
+        pass
+    try:
+        from utils.server_chan_notify import notify_alert
+
+        day = datetime.now().strftime("%Y%m%d")
+        notify_alert(title, body, alert_key="qmt_fatal_%s_%s" % (kind, day), cooldown_sec=60)
+    except Exception:
+        pass
+
+
+def _scan_fatal_file(path: str) -> None:
+    """只跟新增内容。第一次见到文件时停在末尾，不把今天已经过去的错误再推一遍。"""
+    try:
+        size = os.path.getsize(path) if path and os.path.isfile(path) else 0
+    except OSError:
+        return
+    pos = _FATAL_POS.get(path)
+    if pos is None or size < pos:
+        _FATAL_POS[path] = size
+        return
+    if size == pos:
+        return
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            handle.seek(pos)
+            chunk = handle.read()
+            _FATAL_POS[path] = handle.tell()
+    except OSError:
+        return
+    for line in chunk.splitlines():
+        kind = fatal_kind(line)
+        if kind:
+            _push_fatal(kind, line)
+
+
+def watch_formula_fatals(now: Optional[datetime] = None) -> None:
+    now = now or datetime.now()
+    for path in (log_path(now), _engine_log_path(now)):
+        _scan_fatal_file(path)
+
+
 def _consume(text: str) -> None:
     global _BUF
     _BUF += text
@@ -662,6 +769,10 @@ def poll(results_path: str = "") -> Dict[str, Any]:
     if _DIRTY and results_path:
         _write(results_path)
         _DIRTY = False
+    try:
+        watch_formula_fatals()
+    except Exception:
+        pass
     out = dict(_STATUS)
     out["live"] = _LIVE
     out["heartbeat_seen"] = _HB_SEEN

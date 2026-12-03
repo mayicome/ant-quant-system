@@ -150,10 +150,11 @@ def _market_of(full_code):
         if suf in ("SH", "SZ", "BJ"):
             return suf
     c6 = _code6(s)
+    # 920 是北交所新代码段（9 开头），先判 BJ，避免落进 5/6/9 的 SH 分支
+    if c6.startswith(("4", "8", "920")):
+        return "BJ"
     if c6.startswith(("5", "6", "9")):
         return "SH"
-    if c6.startswith(("4", "8")):
-        return "BJ"
     return "SZ"
 
 
@@ -955,8 +956,10 @@ def iter_backtest(ContextInfo):
                     if "." in str(c):
                         dl_codes.append(str(c))
                     else:
-                        # rebuild full code later via download loop using SH/SZ heuristic in CFG codes
-                        if c6.startswith(("5", "6", "9")):
+                        # 重建全代码：920 是北交所新代码段（9 开头），先判 BJ
+                        if c6.startswith(("4", "8", "920")):
+                            dl_codes.append(c6 + ".BJ")
+                        elif c6.startswith(("5", "6", "9")):
                             dl_codes.append(c6 + ".SH")
                         else:
                             dl_codes.append(c6 + ".SZ")
@@ -1075,6 +1078,9 @@ def iter_backtest(ContextInfo):
 
     def _full_from_c6(c6):
         c6 = _code6(c6)
+        # 920 是北交所新代码段（9 开头），先判 BJ，避免落进 5/6/9 的 SH 分支
+        if c6.startswith(("4", "8", "920")):
+            return c6 + ".BJ"
         if c6.startswith(("5", "6", "9")):
             return c6 + ".SH"
         return c6 + ".SZ"

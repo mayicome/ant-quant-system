@@ -30,12 +30,19 @@ from utils.qmt_daily_probe import (  # noqa: E402
     parse_ant_daily_file,
     resolve_today_formula_output,
 )
+from utils.daily_cache_reader import (  # noqa: E402
+    COMPLETED_COVERAGE_RATIO,
+    count_codes_with_day as _count_codes_from_disk,
+    seal_manifest_for_day,
+)
 
 CACHE = ROOT / "data" / "daily_cache"
 MANIFEST = CACHE / "manifest.json"
 
-# Stock-only coverage vs universe_count required to mark manifest completed.
-COMPLETED_COVERAGE_RATIO = 0.99
+
+def _count_codes_with_day(day: str, *, stocks_only: bool = True) -> int:
+    """兼容旧 import 名；统一走公共实现。"""
+    return _count_codes_from_disk(day, stocks_only=stocks_only)
 
 
 def _fmt_px(value: float) -> str:
@@ -190,49 +197,24 @@ def _etf_stem_set() -> set:
                 c6 = "".join(ch for ch in c if ch.isdigit())[-6:].zfill(6)
                 if len(c6) != 6:
                     continue
-                if c6.startswith(("5", "6", "9")):
-                    c = c6 + ".SH"
-                elif c6.startswith(("0", "1", "2", "3")):
-                    c = c6 + ".SZ"
-                else:
-                    c = c6 + ".BJ"
+                from utils.stock_code import to_full_code
+
+                c = to_full_code(c6)
             out.add(c.split("/")[-1])
     _etf_stem_set._cached = out
     return out
-
-
-def _count_codes_with_day(day: str, *, stocks_only: bool = True) -> int:
-    """Count daily_cache CSVs whose last bar date == day (YYYY-MM-DD).
-
-    Default stocks_only=True: exclude ETF (etf_universe.json), matching
-    manifest.universe_count which is the A-share stock pool size.
-    """
-    day = str(day or "")[:10]
-    if not day or not CACHE.is_dir():
-        return 0
-    etf = _etf_stem_set() if stocks_only else set()
-    n = 0
-    for path in CACHE.glob("*.csv"):
-        stem = path.name[:-4] if path.name.lower().endswith(".csv") else path.stem
-        stem = str(stem).strip().upper()
-        if stocks_only and stem in etf:
-            continue
-        if _last_date(path) == day:
-            n += 1
-    return n
 
 
 def _update_manifest(day: str, ok: int, miss: int, universe: int) -> None:
     """Mark completed only when coverage reaches 99% of full universe_count.
 
     Shard SUMMARY.total is typically ~100 and must NOT satisfy the 99% gate.
-    Mid-run writes status=running (and clears a premature completed for the same day).
+    判定与写入统一走 utils.daily_cache_reader.seal_manifest_for_day，
+    与补洞路径共用同一套门槛，避免两处逻辑漂移。
     """
     if not MANIFEST.is_file():
         return
-    data = json.loads(MANIFEST.read_text(encoding="utf-8"))
     day = str(day or "")[:10]
-    universe_full = int(data.get("universe_count") or 0)
     job_total = int(universe or 0)
 
     # Prefer stock-only on-disk coverage for the trade day (ETF excluded; survives multi-shard).
@@ -241,53 +223,47 @@ def _update_manifest(day: str, ok: int, miss: int, universe: int) -> None:
         covered = int(ok)
 
     # Threshold base: full universe from manifest; never a small shard total.
-    if universe_full > 0:
-        base = universe_full
-    else:
-        base = max(job_total, 1)
+    # base=None 让公共函数用 manifest.universe_count；仅在缺失时才退回 job_total。
+    manifest_has_universe = int(json.loads(MANIFEST.read_text(encoding="utf-8")).get("universe_count") or 0) > 0
+    base = None if manifest_has_universe else max(job_total, 1)
 
-    need = max(1, int(base * COMPLETED_COVERAGE_RATIO))
-    success = covered >= need
-
-    data["ok_count"] = covered
-    data["fail_count"] = int(miss or 0)
-    data["skip_count"] = 0
-    data["trigger"] = "qmt_probe"
-    data["primary_source"] = "qmt"
-    data["primary_path"] = "qmt_probe/formula_or_jsonl"
-    data["coverage_ok_ratio"] = round(float(covered) / float(base), 4) if base else 0.0
-
-    nl = chr(10)
-    if success:
-        data["sync_trade_date"] = day
-        data["status"] = "completed"
-        data["finished_at"] = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
-        MANIFEST.write_text(json.dumps(data, ensure_ascii=False, indent=2) + nl, encoding="utf-8")
+    res = seal_manifest_for_day(
+        day,
+        covered=covered,
+        miss=miss,
+        base=base,
+        trigger="qmt_probe",
+        primary_source="qmt",
+        primary_path="qmt_probe/formula_or_jsonl",
+        manifest_path=str(MANIFEST),
+    )
+    # 日志按公共函数实际采取的 action 打，不再预先猜"是否撤回"。
+    action = res.get("action")
+    n_cov, n_base, need = res["covered"], res["base"], res["need"]
+    if action == "completed":
         print(
             "[ingest] manifest 已更新 completed sync_trade_date=%s ok=%d base=%d"
-            % (day, covered, base),
+            % (day, n_cov, n_base),
             flush=True,
         )
-        return
-
-    # Incomplete: progress only. Do not leave a false completed for this day.
-    if str(data.get("sync_trade_date") or "")[:10] == day and str(data.get("status") or "") == "completed":
-        data["status"] = "running"
-        data.pop("finished_at", None)
+    elif action == "retracted":
         print(
             "[ingest] manifest 撤回过早 completed → running（ok=%d < need=%d base=%d）"
-            % (covered, need, base),
+            % (n_cov, need, n_base),
             flush=True,
         )
-    else:
-        data["status"] = "running"
+    elif action == "running":
         print(
             "[ingest] manifest 进度 running ok=%d need=%d base=%d job_total=%d（未标 completed）"
-            % (covered, need, base, job_total),
+            % (n_cov, need, n_base, job_total),
             flush=True,
         )
-    data["pending_trade_date"] = day
-    MANIFEST.write_text(json.dumps(data, ensure_ascii=False, indent=2) + nl, encoding="utf-8")
+    elif action == "skipped_rollback":
+        print(
+            "[ingest] manifest 跳过历史日（ok=%d need=%d，不改动当前标记）"
+            % (n_cov, need),
+            flush=True,
+        )
 
 
 

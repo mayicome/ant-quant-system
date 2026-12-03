@@ -493,8 +493,9 @@ class QmtSectorStore:
         if self._xtdata_name_disabled:
             return "未知"
         try:
-            suffix = ".SH" if code6.startswith("6") else ".SZ"
-            detail = self.xtdata().get_instrument_detail(f"{code6}{suffix}")
+            from utils.stock_code import to_full_code
+
+            detail = self.xtdata().get_instrument_detail(to_full_code(code6, canonical=True))
             if isinstance(detail, dict):
                 n = detail.get("InstrumentName") or detail.get("instrumentName")
                 if n:

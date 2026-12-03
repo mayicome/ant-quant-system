@@ -33,11 +33,18 @@ def code_6_to_full(code: str) -> str:
     c6 = "".join(ch for ch in str(code or "") if ch.isdigit())[:6].zfill(6)
     if c6 == "000000":
         return ""
-    if c6.startswith(("5", "6")):
-        return f"{c6}.SH"
-    if c6.startswith(("4", "8", "920")):
-        return f"{c6}.BJ"
-    return f"{c6}.SZ"
+    # 统一规则见 utils/stock_code.py：BJ(4/8/920) → SH(5/6/9) → SZ。
+    # 此处原先漏了 9 开头的 SH（900 沪市 B 股），会把 900xxx 拼成 .SZ。
+    try:
+        from utils.stock_code import to_full_code
+
+        return to_full_code(c6)
+    except Exception:
+        if c6.startswith(("4", "8", "920")):
+            return f"{c6}.BJ"
+        if c6.startswith(("5", "6", "9")):
+            return f"{c6}.SH"
+        return f"{c6}.SZ"
 
 
 def codes_6_to_full(codes_6: List[str]) -> List[str]:

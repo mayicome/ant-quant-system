@@ -3049,7 +3049,18 @@ class TasksChartsView(QWidget):
                 return
             
             # 查找对应的图表（同时查缓存，确保非当前页的图表如定时清仓也能收到 tick 并执行）
+            # 9 字头任务可能存成 .SZ，行情按 .BJ 推送，精确键对不上就按 6 位代码再找一次。
             chart_data = self._chart_cache.get(stock_code) or self.chart_widgets.get(stock_code)
+            if not chart_data:
+                want = self._norm_stock_code6(stock_code)
+                if want:
+                    for mapping in (self._chart_cache, self.chart_widgets):
+                        for key, data in (mapping or {}).items():
+                            if self._norm_stock_code6(key) == want and isinstance(data, dict):
+                                chart_data = data
+                                break
+                        if chart_data:
+                            break
             if chart_data and 'chart' in chart_data:
                 chart = chart_data['chart']
                 # 当前页才走重绘/规则检查；非当前页只缓存现价，避免 40+ 任务把主线程打满

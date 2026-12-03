@@ -336,11 +336,26 @@ def scan_logic2_meet_candidates(
     min_inflow_wan: float = 3500.0,
     skip_em_hot: bool = True,
     progress=None,
+    score_min: Optional[float] = None,
+    score_max_buy: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """扫描并返回 meet=True 的候选列表与统计。"""
+    """扫描并返回 meet=True 的候选列表与统计。
+
+    score_min / score_max_buy：覆盖打分配置里的合格线与每日上限。
+    调用方（实盘策略）在自己的代码里写死参数时传进来，保证本函数的
+    打分、排名、日志与调用方口径一致；不传则按 data/buy_score_config.json。
+    """
     from utils.daily_cache_reader import load_daily_dataframe
     from utils.eastmoney_board_rank_ctx import _load_stock_info_tag_index
+    from utils.ma_zong_buy_score import compute_score, format_decision, load_config
     from utils.ma_zong_intraday_ctx import clear_ma_zong_intraday_cache, load_ma_zong_intraday_bundle
+
+    # reload=True：避免常驻进程沿用旧缓存（改配置后无需重启）
+    _scfg = dict(load_config(reload=True))
+    if score_min is not None:
+        _scfg["min_score"] = float(score_min)
+    if score_max_buy is not None:
+        _scfg["daily_max_buy"] = int(score_max_buy)
 
     select_fn, ns = _load_logic2_rule()
     as_d = as_of or date.today()
@@ -460,6 +475,18 @@ def scan_logic2_meet_candidates(
             "inflow_wan": q.get("inflow_wan"),
             "meet": bool(extra.get("满足条件")),
         }
+        sc = compute_score(extra, q, _scfg)
+        row_base.update(
+            {
+                "buy_score": sc["total"],
+                "buy_passed": sc["passed"],
+                "buy_score_position": sc["part_position"],
+                "buy_score_sector": sc["part_sector"],
+                "buy_score_shape": sc["part_shape"],
+                "buy_score_cap": sc["part_cap"],
+                "buy_score_detail": sc,
+            }
+        )
         hard_pass_all.append(row_base)
         if row_base["meet"]:
             meet_rows.append(row_base)
@@ -470,6 +497,14 @@ def scan_logic2_meet_candidates(
         "[盘中扫描] 硬门槛通过=%d 满足条件=%d 软门槛未全满足=%d"
         % (len(hard_pass_all), len(meet_rows), len(near_miss))
     )
+
+    from utils.ma_zong_buy_score import rank_and_mark
+
+    _cfg = _scfg
+    ranked = rank_and_mark(hard_pass_all, _cfg)
+    decision_text = format_decision(ranked, _cfg)
+    _log(decision_text)
+    buy_picks = [r for r in ranked if r.get("买入建议") == "是"]
     return {
         "as_of": as_d.isoformat(),
         "mode": bundle.get("mode"),
@@ -477,7 +512,13 @@ def scan_logic2_meet_candidates(
         "error": str(bundle.get("error") or ""),
         "candidates": meet_rows,
         "near_miss": near_miss,
-        "hard_pass_all": hard_pass_all,
+        "hard_pass_all": ranked,
+        "buy_picks": buy_picks,
+        "buy_decision": decision_text,
+        "buy_score_config": {
+            "min_score": float(_cfg.get("min_score") or 60),
+            "daily_max_buy": int(_cfg.get("daily_max_buy") or 2),
+        },
         "stats": {
             "quotes_inflow_pool": n_inflow,
             "cheap_pass": len(cheap),
@@ -487,5 +528,7 @@ def scan_logic2_meet_candidates(
             "hard_pass": len(hard_pass_all),
             "near_miss": len(near_miss),
             "meet": len(meet_rows),
+            "score_passed": sum(1 for r in ranked if r.get("buy_passed")),
+            "score_picks": len(buy_picks),
         },
     }

@@ -285,10 +285,11 @@ def _exchange_of(stock_code: str) -> str:
             return suf
         c = c.split(".", 1)[0]
     digits = "".join(ch for ch in c if ch.isdigit())[:6]
+    # 北交所 4/8/920 必须排在 SH 判断之前：920 是 9 开头，旧逻辑会误判成 SH
+    if digits.startswith(("4", "8", "920")):
+        return "BJ"
     if digits.startswith(("6", "5", "9")):
         return "SH"
-    if digits.startswith(("8", "4")):
-        return "BJ"
     return "SZ"
 
 
@@ -508,8 +509,8 @@ def place_limit_buy(
         record["status"] = "submitted"
         record["msg"] = "passorder_called"
         print(
-            "[下单] 买入 %s px=%s vol=%s account=%s uid=%s src=%s"
-            % (code, px, vol, aid, user_order_id, price_source or "-")
+            "[下单] 买入 %s px=%s vol=%s account=%s uid=%s src=%s qt=%s"
+            % (code, px, vol, aid, user_order_id, price_source or "-", int(quick_trade))
         )
         return True, "ok", record
     except Exception as e:
@@ -593,8 +594,8 @@ def place_limit_sell(
         record["status"] = "submitted"
         record["msg"] = "passorder_called"
         print(
-            "[下单] 卖出 %s px=%s vol=%s account=%s uid=%s src=%s"
-            % (code, px, vol, aid, user_order_id, price_source or "-")
+            "[下单] 卖出 %s px=%s vol=%s account=%s uid=%s src=%s qt=%s"
+            % (code, px, vol, aid, user_order_id, price_source or "-", int(quick_trade))
         )
         return True, "ok", record
     except Exception as e:
@@ -685,8 +686,8 @@ def place_market_sell(
         record["status"] = "submitted"
         record["msg"] = "passorder_called"
         print(
-            "[下单] 市价卖出 %s prType=%s(%s) vol=%s account=%s uid=%s"
-            % (code, pr_type, market_pr_type_name(pr_type), vol, aid, user_order_id)
+            "[下单] 市价卖出 %s prType=%s(%s) vol=%s account=%s uid=%s qt=%s"
+            % (code, pr_type, market_pr_type_name(pr_type), vol, aid, user_order_id, int(quick_trade))
         )
         return True, "ok", record
     except Exception as e:
