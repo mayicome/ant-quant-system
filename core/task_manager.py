@@ -1598,7 +1598,13 @@ class TaskManager(QObject):
     def _publish_qmt_session(self, ui_boot=False) -> bool:
         """把刚写好的 rules_armed 整份打进 QMT 会话文件。写出返回 True，跳过返回 False。"""
         try:
-            from tools.export_qmt_session import OUT, deploy_session_file, export_enabled
+            from tools.export_qmt_session import (
+                OUT,
+                deploy_session_file,
+                export_enabled,
+                session_target_path,
+                session_task_count,
+            )
             import json as _json
 
             try:
@@ -1612,17 +1618,36 @@ class TaskManager(QObject):
                 )
                 new_n = len(raw.get("tasks") or []) if isinstance(raw, dict) else 0
                 old_n = None
-                if OUT.is_file():
-                    prev = OUT.read_text(encoding="utf-8", errors="ignore")
-                    if "USE_SESSION = False" in prev:
-                        old_n = 0
-                    else:
-                        old_n = prev.count('"task_id"')
+                # 取样对象必须是 QMT 实际加载的那份（部署副本），不是项目内的导出源副本。
+                # 两者一旦脱钩（源副本已空、部署副本还留着旧任务），
+                # 只看 OUT 会把 “部署副本非空” 误判成 “空→空” 而永久跳过写入。
+                # 计数走 session_task_count（解两次 json），不能直接数 '"task_id"'——
+                # 会话正文是二次编码，引号都是转义的，数出来恒为 0。
+                try:
+                    tgt = session_target_path()
+                except SystemExit:
+                    tgt = None
+                if tgt is not None and tgt.is_file():
+                    old_n = session_task_count(tgt, encoding="gbk")
+                if old_n is None and OUT.is_file():
+                    old_n = session_task_count(OUT, encoding="utf-8")
+                    if old_n is not None and tgt is not None:
+                        self.logger.info(
+                            "读取生效会话回退到源副本（部署副本不可读）: %s" % OUT
+                        )
                 # 启动时规则还没写上：不要把空会话推进 QMT。
                 # 否则模型先载入 tasks=[]，几秒后规则到了也不会再写会话。
-                if ui_boot and new_n == 0:
+                # 但仅限“生效会话本来就是空的”：部署副本里还挂着旧任务时（跨夜重启、
+                # 或刚清空任务就重启），必须写一份空会话把它盖掉，否则旧腿会复活。
+                # old_n 为 None（读不到）时按“情况未知”保守跳过，与改动前一致。
+                if ui_boot and new_n == 0 and (old_n or 0) == 0:
                     self.logger.info("启动时武装任务仍为空，暂不写入空 QMT 会话")
                     return False
+                if ui_boot and new_n == 0:
+                    self.logger.info(
+                        "启动时武装为空但生效会话仍有 tasks≈%s，写入空会话以清除残留"
+                        % old_n
+                    )
                 # 空→空且非启动：别反复改 mtime，否则 QMT 连打 n:0 武装回执
                 if (not ui_boot) and new_n == 0 and (old_n == 0):
                     self.logger.debug("QMT 会话已是空任务，跳过重复写入")

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -76,18 +77,13 @@ def export_disabled() -> None:
     OUT.write_text(_render(False, {}), encoding="utf-8")
 
 
-def deploy_session_file() -> Path:
-    """把已导出的 ant_session_local.py 转成 GBK，只覆盖 QMT 里的这一份。"""
+def session_target_path() -> Path:
+    """QMT 实际加载的会话文件路径（读 config.ini，不写盘）。
+
+    仅供调用方比对“生效中的会话”用，不带写副作用。
+    """
     import configparser
 
-    if not OUT.is_file():
-        raise SystemExit("还没有会话快照，请先导出")
-    from tools.sync_qmt_gbk import _to_gbk_bytes
-
-    text = OUT.read_text(encoding="utf-8")
-    encoded = _to_gbk_bytes(text, OUT.name)
-    gbk_path = ROOT / "qmt_builtin" / OUT.name
-    gbk_path.write_bytes(encoded)
     config = ROOT / "data" / "config.ini"
     cp = configparser.ConfigParser()
     cp.read(config, encoding="utf-8")
@@ -99,10 +95,59 @@ def deploy_session_file() -> Path:
     dst_dir = Path(raw.replace("/", "\\"))
     if not dst_dir.is_dir():
         raise SystemExit("qmt_python_dir 不存在: %s" % dst_dir)
-    target = dst_dir / OUT.name
+    return dst_dir / OUT.name
+
+
+def session_task_count(path=None, encoding: str = "gbk"):
+    """读会话文件里实际装了几条腿；读不到或无法解析返回 None。
+
+    注意：SESSION 是二次编码的 JSON 字符串，正文里是 \\"task_id\\" 这种转义形态，
+    直接数 count('"task_id"') 永远是 0，必须解两次 json 才准。
+    """
+    try:
+        p = Path(path) if path is not None else session_target_path()
+    except SystemExit:
+        return None
+    if not p.is_file():
+        return None
+    text = None
+    for enc in (encoding, "utf-8", "gbk"):
+        try:
+            text = p.read_text(encoding=enc, errors="ignore")
+            break
+        except Exception:
+            continue
+    if text is None:
+        return None
+    if "USE_SESSION = False" in text:
+        return 0
+    m = re.search(r"SESSION\s*=\s*json\.loads\((.*)\)\s*$", text, re.S)
+    if m:
+        try:
+            payload = json.loads(json.loads(m.group(1)))
+            tasks = payload.get("tasks")
+            if isinstance(tasks, list):
+                return len(tasks)
+        except Exception:
+            pass
+    # 解析失败时退回裸计数（转义后仍保留 task_id 字面量）；0 视为“未知”
+    return text.count("task_id") or None
+
+
+def deploy_session_file() -> Path:
+    """把已导出的 ant_session_local.py 转成 GBK，只覆盖 QMT 里的这一份。"""
+    if not OUT.is_file():
+        raise SystemExit("还没有会话快照，请先导出")
+    from tools.sync_qmt_gbk import _to_gbk_bytes
+
+    text = OUT.read_text(encoding="utf-8")
+    encoded = _to_gbk_bytes(text, OUT.name)
+    gbk_path = ROOT / "qmt_builtin" / OUT.name
+    gbk_path.write_bytes(encoded)
+    target = session_target_path()
     target.write_bytes(encoded)
     sim = Path(r"D:\国金QMT交易端模拟\python")
-    if sim.is_dir() and sim.resolve() != dst_dir.resolve():
+    if sim.is_dir() and sim.resolve() != target.parent.resolve():
         (sim / OUT.name).write_bytes(encoded)
     return target
 

@@ -666,7 +666,7 @@ def _make_rule_dict(
         out = {
             "id": rule_id,
             "type": "best_buy",
-            "enabled": True,
+            "enabled": bool(intent.get("enabled", True)),
             "name": intent.get("name") or "弹性买入",
             "trigger_price": f("trigger_price"),
             "rise_percent": f("rise_percent", DEFAULT_BEST_RISE_PERCENT),

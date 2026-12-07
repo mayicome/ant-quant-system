@@ -292,6 +292,10 @@ REPLAY_STALE_SEC = 120.0
 _REPLAY_ACTIVE = False
 _LAST_HANDLEBAR_TS = 0.0
 _REPLAY_SKIP_NOTE_TS = 0.0
+# 今日会话还没载入（QMT 仍挂着昨日会话，通常在 09:15~09:25 集合竞价这段时间）时不判触发。
+# 否则会拿昨日的均线值 + 集合竞价虚价判出命中，命中即记 done，而报单又被
+# _drop_stale_session 拦下 → 该任务当天彻底作废，后面真跌破也永远不买。
+_STALE_EVAL_NOTE = ""
 _TRADE_DATES = None  # set of datetime.date，来自 QMT，不读本地日历文件
 _TRADE_DATES_LO = None
 _TRADE_DATES_HI = None
@@ -2198,6 +2202,28 @@ def _drop_stale_session(for_night=False):
                 % (session_day, time.strftime("%Y%m%d")),
                 flush=True,
             )
+    return True
+
+
+def _stale_session_eval_blocked() -> bool:
+    """今日会话未载入时返回 True：只更新价，不判触发。
+
+    09:15~09:25 集合竞价这一段，QMT 内存里往往还是昨天的会话，均线触发价也是昨天算的，
+    竞价虚价一穿就判命中。命中会立刻记 done，而报单在 _drop_stale_session 被拦下，
+    结果任务当天彻底作废，真跌破也再不买。所以这段时间干脆不判。
+    """
+    global _STALE_EVAL_NOTE
+    if _session_block_reason() != "wrong_day":
+        return False
+    sess = str(getattr(_RUNNER, "trade_date", "") or "")
+    note = "%s|%s" % (time.strftime("%Y%m%d"), sess)
+    if note != _STALE_EVAL_NOTE:
+        _STALE_EVAL_NOTE = note
+        print(
+            "[交易核心] 今日会话未载入(内存会话=%s)：只更新现价，不判触发，等会话载入后再判"
+            % (sess or "-"),
+            flush=True,
+        )
     return True
 
 
@@ -4138,7 +4164,7 @@ def _seed_snapshots_from_full_tick(codes: List[str]) -> bool:
             _LAST_SEED_LOG_KEY = log_key
     # 补种只写价时，若 tick 回调停掉就不会触发规则。把 full_tick 也送进 runner。
     # 启动保护/历史回放期间只写价，不判触发。
-    if tick_datas and _RUNNER is not None and not _tasks_held():
+    if tick_datas and _RUNNER is not None and not _tasks_held() and not _stale_session_eval_blocked():
         try:
             events = _RUNNER.on_quote_dict(tick_datas)
         except Exception as e:
@@ -4240,6 +4266,13 @@ def _on_tick_body(datas):
             _release_quote_fresh_gate_code(code, tick_time)
 
     if _tasks_held():
+        if price_changed:
+            _flush_results_to_disk(force=False)
+        return
+
+    # 今日会话未载入时只刷新现价，不判触发：命中会被记成 done 但报单被拦，
+    # 任务当天就废了（09:15~09:25 集合竞价的虚价最容易踩这个坑）。
+    if _stale_session_eval_blocked():
         if price_changed:
             _flush_results_to_disk(force=False)
         return
