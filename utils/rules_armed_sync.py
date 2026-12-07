@@ -1692,12 +1692,17 @@ def sync_rules_armed(
         save_json_atomic(rules_path, payload)
         _stash_last_armed(task_manager, tasks)
         _set_rules_armed_session_flag(task_manager, session_changed)
-        try:
-            if task_manager is not None:
-                task_manager._rules_armed_published_at = time.time()
-        except Exception:
-            pass
+        # 只有真正把会话推给 QMT（session_changed=True）才算一次「发布」：
+        # 「仅弹性运行态变化」的写盘 QMT 侧不会重载、不会回新的 ANTRES armed，
+        # 若此时刷新 publish_ts，上一条回执立刻变成「早于本次发布」，
+        # 6 秒宽限后 pending -> failed -> 打 QMT未确认 叹号；
+        # 且 kind=ack 的叹号不靠心跳自动消除，只能等下一次真发布才整批消掉。
         if session_changed:
+            try:
+                if task_manager is not None:
+                    task_manager._rules_armed_published_at = time.time()
+            except Exception:
+                pass
             _push_qmt_session_after_rules(task_manager)
         if logger is not None:
             if not session_changed:

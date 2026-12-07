@@ -39,6 +39,11 @@ def is_unique_broker_sysid(sysid) -> bool:
         return False
     if s.startswith("PO") and len(s) <= 24:
         return False
+    if s.lower().startswith("xt"):
+        # QMT 本地占位委托号（passorder 调用后、还没拿到柜台 6350xxxx 合同号）。
+        # 不是柜台唯一键：不能拿它去升级 PO 占位单，否则会写执行记录、把规则
+        # 回写成 executed/enabled=False，让没进柜台的腿不再重试（2026-12-07 000002）。
+        return False
     return True
 
 

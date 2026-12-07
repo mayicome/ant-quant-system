@@ -1757,8 +1757,40 @@ def _broker_status_int(row: dict) -> int:
         return -1
 
 
+def _stale_local_placeholder_sell(row: dict, now_ts=None) -> bool:
+    """QMT 本地 xt 占位号且迟迟没等到柜台合同号/成交回报 → 不再算占仓。
+
+    passorder 调用后 QMT 先给 xt 前缀本地号；真正进柜台会回填 6350xxxx 并给
+    broker_status / filled。若一直是 xt + submitted，说明单没进柜台（风控拒/丢单），
+    继续把它当「已冻结可卖量」会把后续卖腿误判成无可用仓（2026-12-07 000002）。
+    60 秒宽限保留「已报未成交」的正常占仓，防同一轮重复卖。
+    """
+    sid = str(row.get("order_sysid") or "").strip()
+    if not sid.lower().startswith("xt"):
+        return False
+    if row.get("broker_status") not in (None, "", 0, "0"):
+        return False
+    st = str(row.get("status") or "").strip().lower()
+    if st not in ("submitted", "pending", "accepted"):
+        return False
+    at = str(row.get("at") or row.get("order_time") or "").strip()
+    if not at:
+        return False
+    try:
+        from datetime import datetime as _dt
+
+        _s = at.replace("T", " ").strip()[:19]
+        _t0 = _dt.strptime(_s, "%Y-%m-%d %H:%M:%S").timestamp()
+        _now = float(now_ts) if now_ts is not None else time.time()
+        return (_now - _t0) >= 60.0
+    except Exception:
+        return False
+
+
 def _sell_row_still_open(row: dict) -> int:
     """未完成卖单的剩余股数。已成、已撤、废单返回 0。"""
+    if _stale_local_placeholder_sell(row):
+        return 0
     st = str(row.get("status") or "").strip().lower()
     bst = str(row.get("broker_status_text") or "").strip()
     bi = _broker_status_int(row)
@@ -2940,6 +2972,66 @@ def _handle_order_events(ContextInfo, events, datas, quote_gate: bool = False, q
                         % (code, avail, half_vol, why)
                     )
                     vol = half_vol
+        # 单点/突破/笼子/网格卖出：任务里的 max_volume 是「生成那一刻可用仓」的静态值，
+        # 盘中前面几条腿可能已经成交，报单前必须按实时可卖量再裁一次。
+        # 2026-12-07 000002：14:12 已卖 3300，14:16:46 快照 u=3300，14:17「涨停即清仓」
+        # 仍按 6600 报单被柜台拒；14:19「单点卖出2」按 3400 同样被拒。
+        # best_sell_hit / scheduled_clear_hit 上面已有各自的裁剪，这里不重复处理。
+        if ev_type in (
+            "single_sell_hit",
+            "breakthrough_sell_hit",
+            "cage_sell_hit",
+            "grid_sell_hit",
+        ):
+            try:
+                _snap = _load_py_module(
+                    "ant_account_snapshot", "ant_account_snapshot.py"
+                )
+                if (
+                    _snap is not None
+                    and hasattr(_snap, "sync_account_snapshot_to_results")
+                    and _RESULTS is not None
+                ):
+                    _snap.sync_account_snapshot_to_results(ContextInfo, _RESULTS)
+            except Exception as _e:
+                print("[交易核心] 单点卖持仓同步失败: %s" % _e)
+            _prow = _position_row(code)
+            _can = (int(_effective_can_use_volume(code) or 0) // 100) * 100
+            if _can <= 0:
+                if _prow is None:
+                    # 连持仓行都没有：快照未就绪，解开任务等下一拍，不误杀腿
+                    _unlock_order_task(code, tid, gi_raw, ev_type)
+                    ev["order"] = {
+                        "ok": False,
+                        "price": float(last_px or trig or 0),
+                        "volume": int(vol or 0),
+                        "status": "stale_position_wait",
+                        "msg": "position_not_ready",
+                    }
+                    print("[交易核心] 单点卖持仓快照未就绪，等下一拍 %s" % code)
+                    continue
+                _finalize_sell_no_avail_skip(
+                    po=po,
+                    code=code,
+                    tid=tid,
+                    ev_type=ev_type,
+                    gi_raw=gi_raw,
+                    uid=uid,
+                    px=float(last_px or trig or 0),
+                    planned_vol=int(vol or 0),
+                    can_use=0,
+                    strategy_name="蚂蚁-单点卖出",
+                    ev=ev,
+                    msg="无可用仓位，单点卖失败结束（计划%d股，可用0股）" % int(vol or 0),
+                )
+                changed = True
+                continue
+            if vol <= 0 or vol > _can:
+                print(
+                    "[交易核心] 单点卖按可用裁剪 %s %s -> %s（清仓腿按剩余可用全卖）"
+                    % (code, vol, _can)
+                )
+                vol = _can
         if ev_type in (
             "single_sell_hit",
             "breakthrough_sell_hit",

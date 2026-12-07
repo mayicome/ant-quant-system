@@ -1461,6 +1461,106 @@ class StockChartWidget(QWidget):
 
         return inner_low, inner_high
 
+    def _cage_degenerate_warning_text(self, rules):
+        """检查笼子规则的内区间是否退化成「单点」，返回 (是否退化, 告警富文本)。
+
+        口径与 QMT 侧 ant_tick_runner._cage_inner_bounds、本类 _get_cage_inner_bounds 一致：
+            inner_low  = price_low  + wall_thickness
+            inner_high = price_high - wall_thickness
+        状态机要求价格严格落在 (inner_low, inner_high) 才算「进入笼子」；
+        当 inner_high <= inner_low（壁厚把区间吃光/压反）时永远进不去，该腿会静默不触发。
+
+        典型：600743 区间 [1.77, 1.79] + 壁厚 0.03 -> 内区间 [1.80, 1.76] -> 退化点 1.78。
+        """
+        import html as _html
+        precision = self._get_price_precision()
+        min_tick = 10 ** (-precision)  # A 股 0.01 / ETF 0.001，也是壁厚编辑框最小非零步进
+        eps = 1e-9
+        blocks = []
+        for rule in (rules or []):
+            if not isinstance(rule, dict) or rule.get('type') not in ('cage_buy', 'cage_sell'):
+                continue
+            pl = float(rule.get('price_low') or 0)
+            ph = float(rule.get('price_high') or 0)
+            wt = float(rule.get('wall_thickness') or 0)
+            if ph <= pl:
+                continue  # 区间本身非法由创建流程拦截，不属于壁厚退化
+            inner_low, inner_high = self._get_cage_inner_bounds(rule)
+            inner_width = inner_high - inner_low
+            # 价格只能落在最小价位的整数倍上，而 QMT 侧用严格不等式 inner_low < lp < inner_high。
+            # 因此有效内区间必须「严格宽于一个最小价位」才保证有报价能落入；
+            # 恰好等于一个价位时仍可能两端都是格点、开区间内无价，同样静默不触发。
+            if inner_width > min_tick + eps:
+                continue  # 内区间有效
+            width = ph - pl
+            need_width = 2 * wt + 2 * min_tick  # 留出一个完整价位余量，按此调整后必然有效
+            suggest_high = pl + need_width
+            suggest_low = ph - need_width
+            wt_ceiling = (width - min_tick) / 2.0  # 壁厚上限：改小到该值以下才能留出内区间
+            can_shrink = min_tick < wt_ceiling - eps
+            name = _html.escape(str(rule.get('name') or '笼子规则'))
+            if inner_width <= eps:
+                inner_desc = f" → 退化为单点 {(inner_low + inner_high) / 2.0:.{precision}f} 元"
+            else:
+                inner_desc = (
+                    f" → 仅剩 {inner_width:.{precision}f} 元，窄于最小价位 {min_tick:.{precision}f} 元"
+                )
+            detail = (
+                f"<p><b>{name}</b>　区间 [{pl:.{precision}f}, {ph:.{precision}f}] 元"
+                f"（宽 {width:.{precision}f} 元）　壁厚 {wt:.{precision}f} 元<br>"
+                f"　　有效内区间 = [{inner_low:.{precision}f}, {inner_high:.{precision}f}]"
+                f"{inner_desc}，价格无法进入，<b>该腿不会触发交易</b></p>"
+            )
+            advice_1 = (
+                f"1) <b>增加区间长度</b>：宽度需大于 {2 * wt + min_tick:.3f} 元，建议 ≥ {need_width:.3f} 元"
+                f"（把上沿调到 ≥ {suggest_high:.3f} 元，或把下沿调到 ≤ {suggest_low:.3f} 元）；<br>"
+            )
+            if wt <= 0:
+                advice_2 = "2) <b>改小壁厚</b>：壁厚已为 0（未启用壁厚保护），无需再改小，请采用方式 1。"
+            elif can_shrink:
+                advice_2 = (
+                    f"2) <b>改小壁厚</b>：改到小于 {wt_ceiling:.3f} 元即可留出内区间，"
+                    f"本标的编辑框最小 {min_tick:.3f} 元，可右键规则「编辑壁厚」改小。"
+                )
+            else:
+                advice_2 = (
+                    f"2) <b>改小壁厚</b>：需改到小于 {wt_ceiling:.3f} 元，但本标的最小价位只有 "
+                    f"{min_tick:.3f} 元，编辑框最小只能填 {min_tick:.3f}（或 0），"
+                    f"已无改小空间；只能把壁厚填 0（等于关闭壁厚保护），<b>请优先采用方式 1</b>。"
+                )
+            blocks.append(detail + "<p>" + advice_1 + advice_2 + "</p>")
+        if not blocks:
+            return False, ""
+        kind_note = (
+            "本标的为 ETF/基金，最小价位 0.001 元" if SecurityTypeUtil.is_fund(self.stock_code)
+            else "本标的为 A 股，最小价位 0.01 元"
+        )
+        head = (
+            "<b>笼子规则内区间退化告警</b><br>"
+            "以下规则的有效内区间已被壁厚压成单点，价格永远无法「先进入内区间」，"
+            "<b>该规则当天不会触发</b>：<br>"
+        )
+        tail = (
+            "<p style='color:#888;'>说明：内区间 = [下限+壁厚, 上限-壁厚]，进入条件为价格严格落在其中；"
+            f"{kind_note}。壁厚填 0 即关闭壁厚保护（内区间 = 整个价格区间）。"
+            "规则已保存，请按上述方式调整区间或壁厚。</p>"
+        )
+        return True, head + "".join(blocks) + tail
+
+    def _warn_cage_degenerate(self, rules, title="笼子规则内区间退化"):
+        """检查并在退化时弹出一次非阻断告警；返回是否弹过。"""
+        try:
+            has_bad, text = self._cage_degenerate_warning_text(rules)
+        except Exception as e:
+            self.logger.warning(f"[{self.stock_code}] 笼子内区间退化检查失败: {e}")
+            return False
+        if not has_bad:
+            return False
+        from PyQt5.QtWidgets import QMessageBox
+        QMessageBox.warning(self, title, text)
+        self.logger.warning(f"[{self.stock_code}] 已弹出笼子内区间退化告警")
+        return True
+
     def set_rules(self, rules, redraw=True):
         """设置交易规则列表
         
@@ -1759,6 +1859,7 @@ class StockChartWidget(QWidget):
         default_time = getattr(self, 'scheduled_clear_time', None) or dt_time(14, 56, 0)
         time_str = default_time.strftime("%H:%M:%S") if hasattr(default_time, 'strftime') else "14:56:00"
         added = []
+        new_cage_rules = []
         r1 = {
             'id': f"rule_{uuid.uuid4().hex[:8]}",
             'type': 'breakthrough_sell',
@@ -1789,6 +1890,7 @@ class StockChartWidget(QWidget):
                 'wall_thickness': self._default_cage_wall_thickness()
             }
             self.rules.append(r)
+            new_cage_rules.append(r)
             added.append(f"笼子卖出（{low_name}-涨停）{pct}% {vol}股")
         r_clear = {
             'id': f"rule_{uuid.uuid4().hex[:8]}",
@@ -1811,6 +1913,8 @@ class StockChartWidget(QWidget):
             self.scheduled_clear_timer.start(1000)
         self._save_rules()
         self.update_chart()
+        # 均线到涨停的窄区间 + 0.03 默认壁厚容易退化成单点，批量添加后统一告警
+        self._warn_cage_degenerate(new_cage_rules, "持仓卖出策略 - 笼子内区间退化")
         QMessageBox.information(
             self,
             "持仓卖出策略",
@@ -6209,6 +6313,9 @@ class StockChartWidget(QWidget):
         
         status_text = "（已禁用）" if not rule_enabled else ""
         print(f"添加笼子规则: {rule_name} 价格区间[{price_low:.2f}, {price_high:.2f}] 数量{volume} {status_text}")
+
+        # 设置完成后检查：默认壁厚可能把涨跌停钳位后的窄区间压成单点，导致该腿永远不触发
+        self._warn_cage_degenerate([new_rule])
         
         # 添加完一个规则后，延迟一小段时间再退出添加模式（让按钮保持按下状态一会儿，提供视觉反馈）
         from PyQt5.QtCore import QTimer
@@ -6450,6 +6557,9 @@ class StockChartWidget(QWidget):
             self._save_rules()
             self.update_chart()
             print(f"已修改规则壁厚: {rule_name} -> {rule['wall_thickness']} 元")
+
+            # 改完壁厚立即校验内区间，避免把有效内区间压成单点（A 股最小壁厚 0.01 尤其容易踩）
+            self._warn_cage_degenerate([rule], "编辑壁厚 - 笼子内区间退化")
     
     def _edit_grid_rule_params(self, rule):
         """编辑网格规则参数（仅网格数量）"""
@@ -14106,7 +14216,11 @@ class StockChartWidget(QWidget):
             
             # 保存规则
             self._save_rules()
-        
+
+            # 拖动端点改变价格区间后，笼子规则同样要校验内区间是否退化
+            if self.dragged_rule and self.dragged_rule.get('type') in ('cage_buy', 'cage_sell'):
+                self._warn_cage_degenerate([self.dragged_rule], "调整笼子区间 - 内区间退化")
+
         self.dragging = None
         self.dragged_rule = None
         self.adding_rule = False
