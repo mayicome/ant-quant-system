@@ -15,10 +15,17 @@
 2. 近 ex_div_lookback（默认 20）交易日疑似除权 → 整只不再挂
 3. 该腿已买过（params._filled_legs 与 data/filled_legs.json 合并，
    与生成策略注入 _filled_legs 的来源一致；不连 QMT 做持仓对账）
-4. 选股日之后、今天之前，窗口内日线已出现最低价跌破早盘均线
+4. 基准日之前，窗口内日线已出现最低价跌破早盘均线
    （utils.first_ma_touch.already_touched_ma_in_entry_window）
 
-「今天」与生成时一致：无 backtest_trade_date 时用 date.today()。
+基准日（trade_date）怎么取：
+- 显式传 trade_date / params.backtest_trade_date → 原样使用；
+- 否则按「盘后为次日选股」自动切换：
+  · 交易日 15:00 前（盘前/盘中）→ 今天；
+  · 交易日 15:00 后，且当日日线已同步到 daily_cache → 下一交易日；
+  · 交易日 15:00 后但当日日线尚未同步 → 暂按今天，并在结果里提示重新检查；
+  · 非交易日 → 下一交易日。
+生成侧仍用 mz1_buy_gates.resolve_trade_date（date.today()），本模块的盘后切换只影响「检查」。
 """
 from __future__ import annotations
 
@@ -200,11 +207,153 @@ def _nth_td(d0: date, n: int) -> date:
 
 
 def resolve_trade_date(params: Optional[Dict[str, Any]] = None) -> date:
-    """与 run() 一致：有 backtest_trade_date 用它，否则 date.today()。"""
+    """与 run() 一致：有 backtest_trade_date 用它，否则 date.today()。
+
+    「检查」不用它，用 resolve_check_trade_date（盘后自动切下一交易日）。
+    """
     trade_d = _parse_d((params or {}).get("backtest_trade_date"))
     if trade_d is None:
         trade_d = date.today()
     return trade_d
+
+
+# 收盘小时（15:00 起算盘后）：之后的「检查」默认服务次日选股
+MARKET_CLOSE_HOUR = 15
+# 判定「当日日线已同步」的 CSV 数量门槛。A 股约 5000 只，取 100 避免个别先落盘误判为全量。
+_DAILY_READY_MIN_CODES = 100
+_DAILY_READY_CACHE: Dict[str, bool] = {}
+
+
+def _is_trading_day(d: date) -> bool:
+    """d 是否交易日；日历不可用时退回周一至周五。"""
+    try:
+        from strategy_generator_app.trading_calendar import (
+            get_trading_dates_in_range_sorted,
+        )
+
+        return bool(get_trading_dates_in_range_sorted(d, d))
+    except Exception:
+        pass
+    try:
+        from trading_calendar import (  # type: ignore
+            get_trading_dates_in_range_sorted as _g2,
+        )
+
+        return bool(_g2(d, d))
+    except Exception:
+        return d.weekday() < 5
+
+
+def _next_trading_day_after(d: date) -> date:
+    try:
+        from utils.mz1_buy_gates import next_trading_day
+
+        return next_trading_day(d)
+    except Exception:
+        d2 = d + timedelta(days=1)
+        while d2.weekday() >= 5:
+            d2 += timedelta(days=1)
+        return d2
+
+
+def _daily_ready_for(day: date) -> bool:
+    """当日日线是否已同步到 daily_cache。
+
+    优先看 manifest.sync_trade_date + ok_count（秒级）；用它兜不住的
+    （manifest 还没更新到该日）再数 CSV 末行日期（扫全目录，约 2 秒）。
+    ok_count 要求覆盖一半以上，避免同步刚起步就误判为「已就绪」。
+    """
+    key = day.isoformat()
+    if key in _DAILY_READY_CACHE:
+        return _DAILY_READY_CACHE[key]
+    ok = False
+    try:
+        from utils.daily_cache_reader import load_manifest
+
+        mf = load_manifest() or {}
+        if str(mf.get("sync_trade_date") or "")[:10] == key:
+            try:
+                ok_n = int(mf.get("ok_count") or 0)
+                uni_n = int(mf.get("universe_count") or 0)
+            except (TypeError, ValueError):
+                ok_n, uni_n = 0, 0
+            if ok_n >= max(_DAILY_READY_MIN_CODES, int(uni_n * 0.5)):
+                ok = True
+    except Exception:
+        ok = False
+    if not ok:
+        try:
+            from utils.daily_cache_reader import count_codes_with_day
+
+            ok = int(count_codes_with_day(key) or 0) >= _DAILY_READY_MIN_CODES
+        except Exception:
+            ok = False
+    _DAILY_READY_CACHE[key] = ok
+    return ok
+
+
+def _last_daily_date(c6: str) -> Optional[date]:
+    """该票 daily_cache 末行日期；读不到返回 None。仅用于结果里标注数据截至。"""
+    try:
+        from utils.daily_cache_reader import csv_path_for_code
+
+        p = csv_path_for_code(c6)
+    except Exception:
+        return None
+    if not p or not os.path.isfile(p):
+        return None
+    try:
+        with open(p, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - 400))
+            tail = f.read().decode("utf-8", "replace").strip().splitlines()
+        for line in reversed(tail):
+            if not line:
+                continue
+            d = _parse_d(line.split(",")[0][:10])
+            if d is not None:
+                return d
+    except OSError:
+        return None
+    return None
+
+
+def resolve_check_trade_date(
+    params: Optional[Dict[str, Any]] = None,
+    *,
+    now: Optional[datetime] = None,
+    project_root: Optional[str] = None,
+) -> Tuple[date, str, str]:
+    """「检查」用基准日：盘后/非交易日自动切到下一交易日。
+
+    返回 (基准日, 依据说明, 提示)。提示非空时应在界面上展示。
+    生成侧不受影响，仍用 resolve_trade_date / mz1_buy_gates.resolve_trade_date。
+    """
+    _ = project_root
+    override = _parse_d((params or {}).get("backtest_trade_date"))
+    if override is not None:
+        return override, "指定日期（backtest_trade_date）", ""
+    now = now or datetime.now()
+    today = now.date()
+    if not _is_trading_day(today):
+        nd = _next_trading_day_after(today)
+        return nd, "今天 %s 非交易日，取下一交易日" % today.isoformat(), ""
+    if now.hour < MARKET_CLOSE_HOUR:
+        return today, "交易日内、15:00 前，按今天", ""
+    if _daily_ready_for(today):
+        nd = _next_trading_day_after(today)
+        return (
+            nd,
+            "%s 已收盘且当日日线已同步，按下一交易日" % today.isoformat(),
+            "",
+        )
+    return (
+        today,
+        "盘后但当日日线未同步，暂按今天",
+        "今日（%s）日线还没同步到本地，本次结果未包含今日走势；"
+        "等日线同步完成后再点「检查」，即可得到下一交易日口径。" % today.isoformat(),
+    )
 
 
 def merge_filled_leg_keys(
@@ -401,7 +550,16 @@ def should_check_for_removal(row: Dict[str, Any]) -> bool:
 
 
 def format_row_label(row: Dict[str, Any]) -> str:
-    """列表里展示的检查说明。"""
+    """列表里展示的检查说明，前置「基准 MM-DD」。"""
+    body = _format_row_label_body(row)
+    td = str(row.get("trade_date") or "").strip()[:10]
+    if not td:
+        return body
+    return "【基准 %s】%s" % (td[5:], body or "—")
+
+
+def _format_row_label_body(row: Dict[str, Any]) -> str:
+    """检查说明正文（不含基准日前缀）。"""
     parts: List[str] = []
     ws = str(row.get("window_status") or "")
     if ws == "ended":
@@ -410,7 +568,7 @@ def format_row_label(row: Dict[str, Any]) -> str:
         if should_check_for_removal(row):
             parts.append("未开窗")
         else:
-            parts.append("今天不挂（未开窗），先不要删")
+            parts.append("基准日不挂（未开窗），先不要删")
     if row.get("ex_div"):
         ed = _fmt_d(row.get("ex_div_date"))
         parts.append("疑似除权（%s）" % ed if ed else "疑似除权")
@@ -499,7 +657,11 @@ def check_mz1_pool_preopen(
 
     trade_d = _parse_d(trade_date)
     if trade_d is None:
-        trade_d = resolve_trade_date(params)
+        trade_d, trade_basis, trade_note = resolve_check_trade_date(
+            params, project_root=project_root
+        )
+    else:
+        trade_basis, trade_note = "手动指定日期", ""
 
     if filled_keys is None:
         filled = merge_filled_leg_keys(params, project_root)
@@ -569,6 +731,9 @@ def check_mz1_pool_preopen(
             "window_start": _fmt_d(start_d),
             "window_end": _fmt_d(end_d),
             "trade_date": _fmt_d(trade_d),
+            "check_basis": trade_basis,
+            "check_note": trade_note,
+            "daily_last_date": _fmt_d(_last_daily_date(c6)),
             "ex_div": bool(ex_hit),
             "ex_div_date": ex_d,
             "legs": legs,

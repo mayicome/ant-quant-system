@@ -3820,12 +3820,27 @@ class StrategyGeneratorMainWindow(QMainWindow):
             and (not _check_select(r))
             and any((r.get("legs") or {}).get(leg, {}).get("reasons") for leg in ("MA10", "MA20"))
         )
+        r0 = rows[0] if rows else {}
+        td_txt = str(r0.get("trade_date") or "")
+        basis_txt = str(r0.get("check_basis") or "")
+        note_txt = str(r0.get("check_note") or "")
+        head_txt = ""
+        if td_txt:
+            head_txt = "基准日：%s%s\n" % (
+                td_txt,
+                "（%s）" % basis_txt if basis_txt else "",
+            )
+        if note_txt:
+            head_txt += note_txt + "\n"
+        if head_txt:
+            head_txt += "\n"
         QMessageBox.information(
             self,
-            "检查结果",
-            "已按开盘前条件核对 %d 只。\n"
+            ("检查结果（基准 %s）" % td_txt[5:]) if td_txt else "检查结果",
+            head_txt
+            + "已按开盘前条件核对 %d 只。\n"
             "两腿都不会再挂：%d 只（已勾选，未从池中删除）。\n"
-            "今天未开窗（选股日当天不买）：%d 只（已标注，不勾选，先不要删）。\n"
+            "基准日未开窗（选股日当天不买）：%d 只（已标注，不勾选，先不要删）。\n"
             "仅一腿不挂：%d 只（只标注、不勾选）。"
             % (len(rows), n_both, n_pending, n_one),
         )
@@ -3863,7 +3878,22 @@ class StrategyGeneratorMainWindow(QMainWindow):
                         & ~Qt.ItemIsEditable
                     )
                     t.setItem(r, note_col, it)
-                    it.setToolTip(label)
+                    tip_parts = [label] if label else []
+                    if info:
+                        td_tip = str(info.get("trade_date") or "")
+                        basis_tip = str(info.get("check_basis") or "")
+                        dlast_tip = str(info.get("daily_last_date") or "")
+                        note_tip = str(info.get("check_note") or "")
+                        if td_tip:
+                            tip_parts.append(
+                                "基准日：%s%s"
+                                % (td_tip, "（%s）" % basis_tip if basis_tip else "")
+                            )
+                        if dlast_tip:
+                            tip_parts.append("该票日线截至：%s" % dlast_tip)
+                        if note_tip:
+                            tip_parts.append(note_tip)
+                    it.setToolTip("\n".join(tip_parts) or label)
                 chk = t.item(r, 0)
                 if chk is not None and info:
                     if "check_select" in info:
