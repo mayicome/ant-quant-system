@@ -987,6 +987,7 @@ def main() -> int:
                 use_engine_form=False,
                 use_tick_level=False,
                 fill_mode="same_day_ohlc",
+                allow_daily_fill=True,
                 progress=_progress if len(days) == 1 else None,
                 clear_ticks_on_finish=False,
             )

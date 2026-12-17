@@ -1007,9 +1007,9 @@ class KeyPriceCalculator:
                 # 如果没有chncal模块，简单判断工作日
                 is_trading_day = today.weekday() < 5
             
-            # 判断是否在交易日下午4点后到下一个交易日早上9点半前的时间段
+            # 判断是否在交易日 REFERENCE_SWITCH_TIME(16:30) 后到下一个交易日早上9点半前的时间段
             def is_after_trading_close_to_next_morning():
-                """判断是否在交易日下午4点后到下一个交易日早上9点半前"""
+                """判断是否在交易日 REFERENCE_SWITCH_TIME(16:30) 后到下一个交易日早上9点半前"""
                 if is_trading_day:
                     # 如果是交易日，检查是否在 REFERENCE_SWITCH_TIME 之后
                     if REFERENCE_SWITCH_TIME <= current_time:

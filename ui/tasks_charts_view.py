@@ -155,6 +155,43 @@ class TasksChartsView(QWidget):
         except Exception as e:
             self.logger.debug(f"刷新定时清仓图表失败 {stock_code}: {e}")
     
+    def refresh_charts_after_reference_switch(self) -> int:
+        """盘后 REFERENCE_SWITCH(16:30) 切换时主动刷新所有图表的昨收/涨跌停关键点缓存。
+
+        复用 StockChartWidget._ensure_session_prev_close_and_limits：该函数在
+        is_after_reference_switch() 为真时会 calculate_key_points(force_recalculate=True)，
+        且按 _limits_refreshed_after_switch_on 保证每个图表当天只重算一次。
+        返回实际处理的图表数。
+        """
+        charts = list(getattr(self, "chart_widgets", {}).values())
+        charts.extend(getattr(self, "_chart_cache", {}).values())
+        seen = set()
+        refreshed = 0
+        for chart_data in charts:
+            chart = None
+            if isinstance(chart_data, dict):
+                chart = chart_data.get("chart")
+            elif chart_data is not None:
+                chart = chart_data
+            if chart is None:
+                continue
+            key = id(chart)
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                if hasattr(chart, "_ensure_session_prev_close_and_limits"):
+                    chart._ensure_session_prev_close_and_limits()
+                    refreshed += 1
+            except Exception as e:
+                try:
+                    self.logger.warning(
+                        f"[盘后切换] 刷新 {getattr(chart, 'stock_code', '?')} 昨收缓存失败: {e}"
+                    )
+                except Exception:
+                    pass
+        return refreshed
+
     def handle_early_order_cancel_error(self, order_id, error_msg):
         """将撤单失败回调转发到对应股票图表，提前单无法撤销时结束任务。"""
         handled_any = False

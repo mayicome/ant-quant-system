@@ -315,6 +315,9 @@ def run_user_strategy(
         "utils",
         "strategy_generator_app",
         "task_builder",
+        # 2026-12-14：之前缺 pandas，策略里 `import pandas` 抛 ImportError 被 except 吞掉，
+        # 闸门/砸穿整条 fail-open（12-14 四只该拦没拦）。补进白名单，避免再次静默失效。
+        "pandas",
         "daily_cache_reader",
     }
 

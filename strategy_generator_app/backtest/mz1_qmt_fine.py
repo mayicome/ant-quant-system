@@ -24,6 +24,10 @@ _TEMPLATE_PATH = Path(__file__).resolve().parent / "_mz1_qmt_strategy_template.p
 
 DEFAULT_TICK_DEPTH_CALENDAR_DAYS = 29
 RESULT_PREFIX = "ANT_MZ1_BT|"
+# 高价腿闸门默认值（与实盘 strategy_mz1_highleg_only 的 HIGH_LEG_GATE_RATIO 同口径）
+HIGH_LEG_GATE_RATIO_DEFAULT = 0.957
+# 开盘砸穿默认值（与实盘 OPEN_GAP_BREAK_PCT 同口径）：开盘价 <= 触发线×(1-该值) 则整票不买
+OPEN_GAP_BREAK_PCT_DEFAULT = 0.04
 
 # Guojin QMT userdata watch file (probe 探针 hot-reloads this path).
 # Model trading Forbidden FileIO on project dir; always write under userdata.
@@ -549,6 +553,129 @@ def parse_rise_percent_from_strategy_code(code: str, default: float = 0.0) -> fl
     return float(default)
 
 
+def parse_high_leg_gate_ratio(code: str, default: float = HIGH_LEG_GATE_RATIO_DEFAULT) -> float:
+    """解析策略代码前部模块级常量 HIGH_LEG_GATE_RATIO；缺省或无法解析时返回 default。
+
+    与 parse_rise_percent_from_strategy_code 同一套路，保证回测闸门跟随实盘代码常量。
+    """
+    text = code or ""
+    try:
+        tree = ast.parse(text)
+        for node in tree.body:
+            names = []
+            value = None
+            if isinstance(node, ast.Assign):
+                names = [t.id for t in node.targets if isinstance(t, ast.Name)]
+                value = node.value
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                names = [node.target.id]
+                value = node.value
+            if "HIGH_LEG_GATE_RATIO" in names and value is not None:
+                return float(ast.literal_eval(value))
+    except Exception:
+        pass
+    m = re.search(
+        r"(?m)^HIGH_LEG_GATE_RATIO\s*=\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*(?:#.*)?$",
+        text,
+    )
+    if m:
+        try:
+            return float(m.group(1))
+        except (TypeError, ValueError):
+            return float(default)
+    return float(default)
+
+
+def parse_open_gap_break_pct(code: str, default: float = OPEN_GAP_BREAK_PCT_DEFAULT) -> float:
+    """解析策略代码前部模块级常量 OPEN_GAP_BREAK_PCT；缺省或无法解析时返回 default。"""
+    text = code or ""
+    try:
+        tree = ast.parse(text)
+        for node in tree.body:
+            names = []
+            value = None
+            if isinstance(node, ast.Assign):
+                names = [t.id for t in node.targets if isinstance(t, ast.Name)]
+                value = node.value
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                names = [node.target.id]
+                value = node.value
+            if "OPEN_GAP_BREAK_PCT" in names and value is not None:
+                return float(ast.literal_eval(value))
+    except Exception:
+        pass
+    m = re.search(
+        r"(?m)^OPEN_GAP_BREAK_PCT\s*=\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*(?:#.*)?$",
+        text,
+    )
+    if m:
+        try:
+            return float(m.group(1))
+        except (TypeError, ValueError):
+            return float(default)
+    return float(default)
+
+
+def load_strategy_code_by_id(strategy_id: str, root: Optional[Path] = None) -> str:
+    """按策略 id 读策略 JSON 里的 strategy_code；找不到返回空串。"""
+    sid = str(strategy_id or "").strip()
+    if not sid:
+        return ""
+    root = root or ROOT
+    base = root / "strategy_generator_app" / "config" / "strategies"
+    cand = base / ("%s.json" % sid)
+    if not cand.is_file():
+        cand = None
+        for p in sorted(base.glob("*.json")):
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if str((data or {}).get("id") or "").strip() == sid:
+                cand = p
+                break
+    if cand is None or not cand.is_file():
+        return ""
+    try:
+        data = json.loads(cand.read_text(encoding="utf-8"))
+    except Exception:
+        return ""
+    return str((data or {}).get("strategy_code") or "")
+
+
+def high_leg_gate_ratio_for_strategy(
+    strategy_id: str = "", name: str = "", default: float = HIGH_LEG_GATE_RATIO_DEFAULT
+) -> float:
+    """高价腿闸门值：优先读该策略代码里的 HIGH_LEG_GATE_RATIO，读不到用 default。
+
+    只在「只买高价腿」变体上有意义；其它策略返回 default 也无副作用（模板仅在高价腿分支使用）。
+    """
+    try:
+        if not is_high_leg_only_strategy(strategy_id, name):
+            return float(default)
+    except Exception:
+        pass
+    code = load_strategy_code_by_id(strategy_id)
+    if not code:
+        return float(default)
+    return parse_high_leg_gate_ratio(code, default=default)
+
+
+def open_gap_break_pct_for_strategy(
+    strategy_id: str = "", name: str = "", default: float = OPEN_GAP_BREAK_PCT_DEFAULT
+) -> float:
+    """开盘砸穿阈值：优先读该策略代码里的 OPEN_GAP_BREAK_PCT，读不到用 default。"""
+    try:
+        if not is_high_leg_only_strategy(strategy_id, name):
+            return float(default)
+    except Exception:
+        pass
+    code = load_strategy_code_by_id(strategy_id)
+    if not code:
+        return float(default)
+    return parse_open_gap_break_pct(code, default=default)
+
+
 def _mz1_name_matches_ma_buy(name: str = "") -> bool:
     n = str(name or "")
     return ("马总逻辑1" in n) and ("MA10/20" in n or "MA10" in n) and ("买" in n)
@@ -603,6 +730,9 @@ STRATEGY_IDS_MZ1_OPEN = (
     "strategy_861152da",  # 买：开盘单点买入（single_buy + open）
 )
 
+# 只买高价腿变体（两腿规则都生成、只有高价腿 enabled=True）
+STRATEGY_IDS_MZ1_HIGH_LEG_ONLY = ("strategy_mz1_highleg_only",)
+
 
 def is_mz1_open_buy_strategy(
     strategy_id: str = "", name: str = "", engine: Any = None, profile: Any = None
@@ -629,6 +759,23 @@ def trigger_mode_for_strategy(strategy_id: str = "", name: str = "") -> str:
     return "open" if is_mz1_open_buy_strategy(strategy_id, name) else "ma"
 
 
+def is_high_leg_only_strategy(
+    strategy_id: str = "", name: str = "", engine: Any = None, profile: Any = None
+) -> bool:
+    """「只买高价腿」变体（strategy_mz1_highleg_only）。
+
+    实盘策略 run() 里两腿规则都会生成，但只有一条 enabled=True：
+      ① 任一腿已触发过（filled / already_touched）→ 后一腿全部 disable，不补票；
+      ② 全新票才按两腿触发价比价，disable 低价腿。
+    回测模板原本不看 enabled，两腿都撮合，这里显式识别后透传 CFG.high_leg_only。
+    """
+    sid = str(strategy_id or "").strip()
+    if sid in STRATEGY_IDS_MZ1_HIGH_LEG_ONLY:
+        return True
+    n = str(name or "")
+    return ("只买高价腿" in n) or ("高价腿" in n and "买" in n)
+
+
 def is_mz1_qmt_buy_strategy(
     strategy_id: str = "", name: str = "", engine: Any = None, profile: Any = None
 ) -> bool:
@@ -652,6 +799,9 @@ def build_qmt_strategy_source(
     rise_percent: float = 0.0,
     fill_mode: str = "best_buy",
     trigger_mode: str = "ma",
+    high_leg_only: bool = False,
+    high_leg_gate_ratio: float = HIGH_LEG_GATE_RATIO_DEFAULT,
+    open_gap_break_pct: float = OPEN_GAP_BREAK_PCT_DEFAULT,
     from_t1: bool = True,
     run_tag: str = "",
     daily_pools: Optional[Dict[str, Dict[str, Any]]] = None,
@@ -733,6 +883,9 @@ def build_qmt_strategy_source(
         "min_order_amount": float(min_order_amount),
         "fill_mode": mode,
         "trigger_mode": ("open" if str(trigger_mode or "ma").strip().lower() == "open" else "ma"),
+        "high_leg_only": bool(high_leg_only),
+        "high_leg_gate_ratio": float(high_leg_gate_ratio),
+        "open_gap_break_pct": float(open_gap_break_pct),
         "from_t1": bool(from_t1),
         "run_tag": tag,
         "result_prefix": RESULT_PREFIX,

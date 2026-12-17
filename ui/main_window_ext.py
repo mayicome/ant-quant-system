@@ -439,6 +439,13 @@ class MainWindowExt(Ui_mainWindow):
         self.schedule_reload_timer.timeout.connect(self._check_scheduled_reload)
         self.schedule_reload_timer.start(5000)
         self._load_scheduled_reload_from_disk()
+
+        # 盘后 REFERENCE_SWITCH(16:30) 切换后主动刷新图表昨收/关键点缓存。
+        # 程序常驻、窗口未重启时，图表 calculate_key_points 的缓存不会跨日失效，
+        # 需要在切换点主动触发一次重算（日线 16:06 左右已全部写完）。
+        self.post_switch_refresh_timer = QTimer()
+        self.post_switch_refresh_timer.timeout.connect(self._check_post_switch_cache_refresh)
+        self.post_switch_refresh_timer.start(15000)
         # 部分环境在首帧前交易日历未就绪，延迟再刷一次缺省时间，避免仍显示旧逻辑「+1 小时」
         QTimer.singleShot(300, partial(self._reapply_schedule_reload_default_display))
         app0 = QApplication.instance()
@@ -4389,6 +4396,38 @@ class MainWindowExt(Ui_mainWindow):
         self.schedule_reload_status.setText("未预约")
         self.schedule_reload_status.setStyleSheet(self._schedule_reload_status_base_style + "color: #666;")
         self.logger.info("[定时重载] 已清除预约")
+
+    def _check_post_switch_cache_refresh(self):
+        """交易日 16:30 切换为次日布局基准时，主动刷新已打开图表的昨收缓存。
+
+        只给「程序常驻、窗口未重启」兜底；每个图表内部另有
+        _limits_refreshed_after_switch_on 防止同一天重复重算。
+        图表尚未创建时返回，等下一次 tick 再试，不提前标记完成。
+        """
+        try:
+            now = datetime.now()
+            if not is_tradeday(now.date()):
+                return
+            from utils.trading_day import is_after_reference_switch
+            if not is_after_reference_switch(now):
+                return
+            if getattr(self, "_post_switch_refreshed_on", None) == now.date():
+                return
+            tcv = getattr(self, "tasks_charts_view", None)
+            if tcv is None or not hasattr(tcv, "refresh_charts_after_reference_switch"):
+                return
+            n = tcv.refresh_charts_after_reference_switch()
+            if n <= 0:
+                return
+            self._post_switch_refreshed_on = now.date()
+            self.logger.info(
+                f"[盘后切换] {now.strftime('%H:%M:%S')} 已按次日基准刷新 {n} 个图表的昨收/关键点缓存"
+            )
+        except Exception as e:
+            try:
+                self.logger.warning(f"[盘后切换] 刷新缓存失败: {e}")
+            except Exception:
+                pass
 
     def _check_scheduled_reload(self):
         """定时检查一次性预约是否到点（串行执行，防止重复触发）。"""

@@ -735,8 +735,10 @@ class TaskManager(QObject):
                         "scheduled_clear_executed",
                     ]:
                         rr.pop(k, None)
-                    # enabled/cage_entered/early_order 等也属于运行时展示状态，忽略以提高匹配成功率
+                    # enabled/cage_entered/early_order 等也属于运行时展示状态，忽略以提高匹配成功率；
+                    # disabled_reason 是 enabled 的附属说明，同样忽略，避免原因变化导致执行态回灌不上
                     rr.pop("enabled", None)
+                    rr.pop("disabled_reason", None)
                     rr.pop("cage_entered", None)
                     rr.pop("early_order", None)
                     return json.dumps(rr, sort_keys=True, ensure_ascii=False, default=str)
@@ -1015,6 +1017,7 @@ class TaskManager(QObject):
                             for k in list(self._RULE_EXEC_KEYS):
                                 rr.pop(k, None)
                             rr.pop("enabled", None)
+                            rr.pop("disabled_reason", None)
                             rr.pop("cage_entered", None)
                             rr.pop("early_order", None)
                             rule_key = json.dumps(rr, sort_keys=True, ensure_ascii=False, default=str)

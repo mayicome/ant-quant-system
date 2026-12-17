@@ -2795,6 +2795,20 @@ class SectorStockFilterThread(QThread):
                     if dd.empty:
                         continue
 
+                    # 选股日收盘价：口径与 tools/add_close_price_to_selection_xls.py 一致
+                    # （本地日线库 data/daily_cache 中该选股日的 close）。
+                    # 统一由选股程序落「收盘价」列，不再依赖规则各自输出或事后补丁。
+                    _sel_close = ""
+                    try:
+                        _last_row = dd.iloc[-1]
+                        _last_day = str(_last_row.get("date") or "")[:10]
+                        if _last_day == screen_str:
+                            _cv = _last_row.get("close")
+                            if _cv is not None and not pd.isna(_cv):
+                                _sel_close = round(float(_cv), 2)
+                    except Exception:
+                        _sel_close = ""
+
                     sectors_str = ";".join(sorted(sectors))
                     for r in enabled_rules:
                         if not self.is_running:
@@ -2925,6 +2939,7 @@ class SectorStockFilterThread(QThread):
                                 "stock_name": stock_name,
                                 "sectors": sectors_str,
                                 "as_of": screen_str,
+                                "close": _sel_close,
                                 "extra": hit_extra,
                             }
                             self.stock_found.emit(rec)
@@ -5060,7 +5075,8 @@ class SectorStockFilterDialog(QDialog):
             w = QWidget()
             v = QVBoxLayout()
             table = QTableWidget()
-            base_cols = ["股票代码", "股票名称", "所属板块", "选股日"]
+            # 「收盘价」为选股当日收盘，所有规则结果统一携带，不依赖规则自身输出
+            base_cols = ["股票代码", "股票名称", "所属板块", "选股日", "收盘价"]
             cols = base_cols + [k for k in (extra_keys or []) if k and k not in base_cols]
             table.setColumnCount(len(cols))
             table.setHorizontalHeaderLabels(cols)
@@ -5101,6 +5117,7 @@ class SectorStockFilterDialog(QDialog):
         stock_name = str(rec.get("stock_name") or "")
         sectors = str(rec.get("sectors") or "")
         as_of = str(rec.get("as_of") or "")
+        close_val = rec.get("close", "")
         extra = rec.get("extra") if isinstance(rec.get("extra"), dict) else {}
         is_first_board = self._is_first_board_rule_name(rule_name)
         if is_first_board and isinstance(extra, dict):
@@ -5132,6 +5149,8 @@ class SectorStockFilterDialog(QDialog):
             return
 
         merged_extra = self._enrich_stock_result_extra(stock_code, as_of, extra)
+        # 规则若自带「收盘价」，一律以筛选线程按选股日取的值覆盖，保证口径统一
+        merged_extra["收盘价"] = close_val
         if is_first_board:
             merged_extra.pop("今日连板数", None)
 
@@ -5145,7 +5164,8 @@ class SectorStockFilterDialog(QDialog):
         if existing_idx is None:
             row_idx = table.rowCount()
             table.insertRow(row_idx)
-            base = {"code": stock_code, "name": stock_name, "sectors": sectors, "as_of": as_of}
+            base = {"code": stock_code, "name": stock_name, "sectors": sectors,
+                    "as_of": as_of, "收盘价": close_val}
             base.update(merged_extra)
             rows.append(base)
 
@@ -5156,6 +5176,7 @@ class SectorStockFilterDialog(QDialog):
             table.setItem(row_idx, col_map.get("股票名称", 1), QTableWidgetItem(stock_name))
             table.setItem(row_idx, col_map.get("所属板块", 2), QTableWidgetItem(sectors))
             table.setItem(row_idx, col_map.get("选股日", 3), QTableWidgetItem(as_of))
+            table.setItem(row_idx, col_map.get("收盘价", 4), QTableWidgetItem(str(close_val)))
             for k, v in merged_extra.items():
                 if k in col_map:
                     table.setItem(row_idx, col_map[k], QTableWidgetItem(str(v) if v is not None else ""))
@@ -5370,11 +5391,11 @@ class SectorStockFilterDialog(QDialog):
         if not file_path.lower().endswith(".xls"):
             file_path += ".xls"
 
-        base_cols = ["股票代码", "股票名称", "所属板块", "选股日"]
+        base_cols = ["股票代码", "股票名称", "所属板块", "选股日", "收盘价"]
         extra_cols: List[str] = []
         for rr in rows:
             for k in rr.keys():
-                if k in ("code", "name", "sectors", "as_of"):
+                if k in ("code", "name", "sectors", "as_of", "收盘价"):
                     continue
                 if is_first_board and k == "今日连板数":
                     continue
@@ -5390,6 +5411,7 @@ class SectorStockFilterDialog(QDialog):
                 "股票名称": rr.get("name", ""),
                 "所属板块": rr.get("sectors", ""),
                 "选股日": rr.get("as_of", ""),
+                "收盘价": rr.get("收盘价", ""),
             }
             for k in extra_cols:
                 v = rr.get(k, "")
@@ -5445,11 +5467,11 @@ class SectorStockFilterDialog(QDialog):
         if not file_path.lower().endswith(".xls"):
             file_path += ".xls"
 
-        base_cols = ["股票代码", "股票名称", "所属板块", "选股日"]
+        base_cols = ["股票代码", "股票名称", "所属板块", "选股日", "收盘价"]
         extra_cols: List[str] = []
         for rr in rows:
             for k in rr.keys():
-                if k in ("code", "name", "sectors", "as_of"):
+                if k in ("code", "name", "sectors", "as_of", "收盘价"):
                     continue
                 if is_first_board and k == "今日连板数":
                     continue
@@ -5465,6 +5487,7 @@ class SectorStockFilterDialog(QDialog):
                 "股票名称": rr.get("name", ""),
                 "所属板块": rr.get("sectors", ""),
                 "选股日": rr.get("as_of", ""),
+                "收盘价": rr.get("收盘价", ""),
             }
             for k in extra_cols:
                 v = rr.get(k, "")
@@ -5591,10 +5614,11 @@ class SectorStockFilterDialog(QDialog):
                         "股票名称": rr.get("name", ""),
                         "所属板块": rr.get("sectors", ""),
                         "选股日": rr.get("as_of", ""),
+                        "收盘价": rr.get("收盘价", ""),
                         "规则": rname,
                     }
                     for k, v in rr.items():
-                        if k in ("code", "name", "sectors", "as_of"):
+                        if k in ("code", "name", "sectors", "as_of", "收盘价"):
                             continue
                         if k not in stock_copy:
                             stock_copy[k] = v
@@ -5605,7 +5629,7 @@ class SectorStockFilterDialog(QDialog):
                 if "股票代码" in df.columns:
                     df["股票代码"] = df["股票代码"].astype(str).str.strip().str.zfill(6)
             else:
-                df = pd.DataFrame(columns=["股票代码", "股票名称", "所属板块", "选股日", "规则"])
+                df = pd.DataFrame(columns=["股票代码", "股票名称", "所属板块", "选股日", "收盘价", "规则"])
             try:
                 save_xls_with_text_code(file_path, df)
             except Exception as e:

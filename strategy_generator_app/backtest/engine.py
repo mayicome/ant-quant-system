@@ -1013,6 +1013,7 @@ def run_backtest_segmented(
     use_engine_form: bool = False,
     use_tick_level: bool = True,
     fill_mode: str = "tick",
+    allow_daily_fill: bool = False,
     initial_positions: Optional[Dict[str, Dict[str, Any]]] = None,
     carry_over_pending_intents: bool = False,
     progress: BacktestProgressFn = None,
@@ -1030,6 +1031,12 @@ def run_backtest_segmented(
 
     scheduled_buy_fills：接续卖出时按买入成交明细按日注入仓位（只加量、不改现金；T+1 不可当日卖）。
     first_buy_date_hints：注入时若尚无首次买入日，优先用上轮导出的首次买入日。
+
+    fill_mode / allow_daily_fill：
+      - 默认 fill_mode="tick"。
+      - fill_mode 为 same_day_ohlc/daily/ohlc 时必须显式传 allow_daily_fill=True，
+        否则报错——避免「有 tick 用 tick、缺 tick 静默回落日线造成虚高」。
+      - allow_daily_fill=True 仅放行显式日线粗回测（同日 OHLC 撮合，不读 tick）。
 
     daily_pool_provider(day) -> {"codes": [...], "selection_date_by_code": {...}, ...} | None
       若提供：每个交易日开盘前替换股票池，并写入各段 strategy_params.selection_date_by_code
@@ -1076,17 +1083,19 @@ def run_backtest_segmented(
 
     _fm = (fill_mode or "tick").strip().lower()
     if _fm in ("same_day_ohlc", "daily_ohlc", "ohlc", "daily"):
-        raise ValueError(
-            "fill_mode=same_day_ohlc（日线撮合）已禁用："
-            "有 tick 用 tick 回测，无 tick 则跳过并报告缺 tick，禁止日线兜底。"
-            "请使用 fill_mode='tick'（默认）。"
-        )
+        if not allow_daily_fill:
+            raise ValueError(
+                "fill_mode=same_day_ohlc（日线撮合）默认禁用："
+                "有 tick 用 tick 回测，无 tick 则跳过并报告缺 tick，禁止日线兜底。"
+                "如需显式日线粗回测，请同时传 allow_daily_fill=True。"
+            )
+        _fm = "same_day_ohlc"
     elif _fm in ("next_day_open", "next_day"):
         _fm = "next_day_open"
     else:
         _fm = "tick"
-    # 日线同日撮合已硬禁用；use_same_day_ohlc 恒为 False
-    use_same_day_ohlc = False
+    # 日线同日撮合：仅在 allow_daily_fill=True 时启用（显式、非兜底）
+    use_same_day_ohlc = _fm == "same_day_ohlc"
     use_tick_level_eff = bool(use_tick_level) and _fm == "tick"
     use_next_day_open = (not use_tick_level_eff) and _fm == "next_day_open"
 
@@ -1749,6 +1758,13 @@ def run_backtest_segmented(
             effective_intents: List[Dict[str, Any]] = intents
             if carry_over_pending_intents and seg_idx > 0 and pending_intents:
                 effective_intents = pending_intents + intents
+            # 策略生成的"禁用意图"（如开盘溢价过高，enabled=False）仅供实盘图表显示禁用标签，
+            # 不参与回测撮合；过滤后与旧版直接 continue 不生成意图的回测口径完全一致。
+            if effective_intents:
+                effective_intents = [
+                    it for it in effective_intents
+                    if not (isinstance(it, dict) and it.get("enabled") is False)
+                ]
 
             # 记录该段生成并用于撮合的 intents（等价于该段生成任务）
             if effective_intents:
@@ -2000,6 +2016,7 @@ def run_backtest(
     use_engine_form: bool = False,
     use_tick_level: bool = True,
     fill_mode: str = "tick",
+    allow_daily_fill: bool = False,
     strategy_generation_time: str = "09:25",
     strategy_run_start_time: str = "09:30",
     strategy_run_end_time: str = "15:00",
@@ -2031,6 +2048,7 @@ def run_backtest(
         use_engine_form=use_engine_form,
         use_tick_level=use_tick_level,
         fill_mode=fill_mode,
+        allow_daily_fill=allow_daily_fill,
         initial_positions=initial_positions,
         progress=progress,
         clear_ticks_on_finish=clear_ticks_on_finish,

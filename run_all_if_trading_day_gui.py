@@ -163,6 +163,7 @@ class Worker(QThread):
         use_asof_freeze: bool,
         stop_on_gate_fail: bool = True,
         capital_flow_selenium_fallback: bool = False,
+        capital_flow_auto_retry: bool = True,
         parent=None,
     ):
         super().__init__(parent)
@@ -172,6 +173,7 @@ class Worker(QThread):
         self.use_asof_freeze = use_asof_freeze
         self.stop_on_gate_fail = stop_on_gate_fail
         self.capital_flow_selenium_fallback = bool(capital_flow_selenium_fallback)
+        self.capital_flow_auto_retry = bool(capital_flow_auto_retry)
         self._stop_wechat = False
         self._stop_capital_flow = False
         self._abort = False
@@ -202,7 +204,7 @@ class Worker(QThread):
                     use_asof_freeze=self.use_asof_freeze,
                     wechat_auto_retry=True,
                     stop_wechat_retry=lambda: self._stop_wechat,
-                    capital_flow_auto_retry=True,
+                    capital_flow_auto_retry=self.capital_flow_auto_retry,
                     stop_capital_flow_retry=lambda: self._stop_capital_flow,
                     capital_flow_selenium_fallback=self.capital_flow_selenium_fallback,
                     sleep_between=1.0,
@@ -257,6 +259,10 @@ class PostMarketWindow(QMainWindow):
         self.status_by_id: Dict[str, str] = {}
         self.worker: Optional[Worker] = None
         self._pipeline_busy = False
+        # 定时模式：主力资金流定时口径失败后，自动按手动口径（Selenium 兜底）补跑一次
+        self._auto_cf_fallback_done = False
+        self._auto_cf_fallback_recovered = False
+        self._auto_cf_continue_done = False
         self._close_at = datetime.combine(
             self.today + timedelta(days=1), datetime.strptime("09:00", "%H:%M").time()
         )
@@ -571,6 +577,8 @@ class PostMarketWindow(QMainWindow):
         *,
         use_asof_freeze: bool,
         stop_on_gate_fail: bool,
+        capital_flow_selenium_fallback: Optional[bool] = None,
+        capital_flow_auto_retry: bool = True,
     ) -> None:
         if not self._asof_ready:
             QMessageBox.information(self, "批跑", "目标交易日仍在解析，请稍候。")
@@ -590,7 +598,12 @@ class PostMarketWindow(QMainWindow):
             live_only=self.live_only,
             use_asof_freeze=use_asof_freeze,
             stop_on_gate_fail=stop_on_gate_fail,
-            capital_flow_selenium_fallback=not self.scheduled,
+            capital_flow_selenium_fallback=(
+                not self.scheduled
+                if capital_flow_selenium_fallback is None
+                else bool(capital_flow_selenium_fallback)
+            ),
+            capital_flow_auto_retry=capital_flow_auto_retry,
             parent=self,
         )
         # 新一轮任务重置停止标志
@@ -607,7 +620,7 @@ class PostMarketWindow(QMainWindow):
             self._set_status(sid, STATUS_RETRY, "执行中（白名单失败会自动重试）")
         elif sid == "capital_flow":
             if self.scheduled:
-                tip = "执行中（未合格则等待本地主力净流入合格，不反复抓取）"
+                tip = "执行中（push2 失败即改用网页Selenium补跑；仍失败才等本地产物）"
             else:
                 tip = "执行中（东财失败后改用网页Selenium；仍未合格则等待本地产物）"
             self._set_status(sid, STATUS_RETRY, tip)
@@ -623,28 +636,90 @@ class PostMarketWindow(QMainWindow):
         if sid in ("daily_cache", "capital_flow") and not ok:
             self.btn_continue.setEnabled(True)
 
+    def _pending_after_gate(self) -> List[str]:
+        """日线门禁之后状态未成功、且仍在表格里的步骤 id。"""
+        past_gate = False
+        out: List[str] = []
+        for s in self.steps:
+            if s.id == "daily_cache":
+                past_gate = True
+                continue
+            if not past_gate or s.id not in self.row_by_id:
+                continue
+            if self.status_by_id.get(s.id) != STATUS_OK:
+                out.append(s.id)
+        return out
+
     def _on_all_done(self) -> None:
         self._set_controls_busy(False)
         self._append_log("本批执行结束。")
         self._refresh_completeness()
-        # 终局 Server酱（定时模式）
-        if self.scheduled:
-            try:
-                from run_all_if_trading_day import _notify_daily_batch
+        if not self.scheduled:
+            return
 
-                failed = [
-                    self.step_by_id[sid].name
-                    for sid, st in self.status_by_id.items()
-                    if st == STATUS_FAIL and sid in self.step_by_id
-                ]
-                _notify_daily_batch(
-                    self.asof,
-                    status="ok" if not failed else "partial_fail",
-                    failed=failed,
-                    live_only=self.live_only,
+        cf_status = self.status_by_id.get("capital_flow")
+
+        # 1) 定时口径首次失败 → 自己再跑一遍「手动模式」的第5项：
+        #    push2 失败后打开东财资金流页、改走 --selenium 网页翻页（>=3000 早停）。
+        #    与手动「仅重新获取勾选项」口径一致；不再进 2 小时本地等待，失败立即通知。
+        if cf_status == STATUS_FAIL and not self._auto_cf_fallback_done:
+            self._auto_cf_fallback_done = True
+            self._append_log(
+                "[自动补跑] 主力资金流定时口径失败，改按手动口径"
+                "（push2 失败后打开东财页 + --selenium 网页翻页）再跑一次…"
+            )
+            self._start_worker(
+                ["capital_flow"],
+                use_asof_freeze=True,
+                stop_on_gate_fail=False,
+                capital_flow_selenium_fallback=True,
+                capital_flow_auto_retry=False,
+            )
+            return
+
+        # 2) 补跑成功 → 把门禁之后没跑的步骤继续跑完，省得再手工点「从失败门禁后继续」
+        if (
+            self._auto_cf_fallback_done
+            and cf_status == STATUS_OK
+            and not self._auto_cf_continue_done
+        ):
+            self._auto_cf_fallback_recovered = True
+            pending = self._pending_after_gate()
+            if pending:
+                self._auto_cf_continue_done = True
+                self._append_log(
+                    "[自动补跑] 主力资金流已恢复，继续执行后续 %d 个步骤…" % len(pending)
                 )
-            except Exception as e:
-                self._append_log(f"终局通知失败: {e}")
+                self._on_continue_after_gate()
+                return
+
+        # 3) 终局 Server酱（定时模式）；补跑失败才提示需要手工操作
+        note = ""
+        if self._auto_cf_fallback_done:
+            if self._auto_cf_fallback_recovered:
+                note = "主力资金流定时口径失败后已由自动补跑（手动口径 Selenium 兜底）恢复，无需手工处理。"
+            else:
+                note = (
+                    "主力资金流自动补跑（手动口径 Selenium 兜底）仍失败；"
+                    "请手工打开盘后批跑，清空勾选后仅勾选第5项，点「仅重新获取勾选项」。"
+                )
+        try:
+            from run_all_if_trading_day import _notify_daily_batch
+
+            failed = [
+                self.step_by_id[sid].name
+                for sid, st in self.status_by_id.items()
+                if st == STATUS_FAIL and sid in self.step_by_id
+            ]
+            _notify_daily_batch(
+                self.asof,
+                status="ok" if not failed else "partial_fail",
+                failed=failed,
+                note=note,
+                live_only=self.live_only,
+            )
+        except Exception as e:
+            self._append_log(f"终局通知失败: {e}")
 
     def _ordered_ids(self, wanted: Set[str]) -> List[str]:
         return [s.id for s in self.steps if s.id in wanted and s.id in self.row_by_id]
@@ -684,21 +759,9 @@ class PostMarketWindow(QMainWindow):
 
     def _on_continue_after_gate(self) -> None:
         # 从门禁之后继续剩余未成功步骤
-        past_gate = False
-        wanted: Set[str] = set()
-        for s in self.steps:
-            if s.id == "daily_cache":
-                past_gate = True
-                continue
-            if not past_gate:
-                continue
-            if s.id not in self.row_by_id:
-                continue
-            if self.status_by_id.get(s.id) != STATUS_OK:
-                wanted.add(s.id)
         self.btn_continue.setEnabled(False)
         self._start_worker(
-            self._ordered_ids(wanted),
+            self._pending_after_gate(),
             use_asof_freeze=not self.scheduled,
             stop_on_gate_fail=True,
         )
@@ -747,7 +810,18 @@ class PostMarketWindow(QMainWindow):
         self._refresh_completeness()
         ids = [s.id for s in self.steps if s.id in self.row_by_id]
         self._append_log("定时模式：开始自动顺序执行…")
-        self._start_worker(ids, use_asof_freeze=False, stop_on_gate_fail=True)
+        # 2026-12-16：把资金流补跑提前到「push2 失败当场」。
+        # 原定时口径首轮 capital_flow_selenium_fallback=False，push2 失败后
+        # 直接进 _wait_capital_flow_qualified 等 2 小时本地 CSV，批次永远不结束，
+        # 挂在 _on_all_done 的自动补跑因此永不触发。这里让首轮就允许 Selenium
+        # 网页翻页兜底（手动口径），成功即继续后续步骤，不再干等；Selenium 仍
+        # 失败才退回原来的本地等待作为最后兜底。
+        self._start_worker(
+            ids,
+            use_asof_freeze=False,
+            stop_on_gate_fail=True,
+            capital_flow_selenium_fallback=True,
+        )
 
     def _tick_auto_close(self) -> None:
         now = datetime.now()

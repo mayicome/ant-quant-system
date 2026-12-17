@@ -2292,6 +2292,8 @@ class StockChartWidget(QWidget):
                     rule_name = rule.get('name', '未命名规则')
                     if any(t['name'] == rule_name for t in immediate_triggers):
                         rule['enabled'] = False
+                        # 启动前人工禁用：只显示「已禁用」，不保留生成时的原因
+                        rule.pop('disabled_reason', None)
                 
                 self._save_rules()
                 self.update_chart()
@@ -5541,6 +5543,8 @@ class StockChartWidget(QWidget):
             
             # 执行启用/禁用
             rule['enabled'] = new_enabled
+            # 人工改过启用态后，清掉生成任务时落的禁用原因，避免标签显示过期原因
+            rule.pop('disabled_reason', None)
             
             # 保存并更新图表
             self._save_rules()
@@ -11265,6 +11269,12 @@ class StockChartWidget(QWidget):
             return False
         return self._rule_price_is_tradeable(pl) and self._rule_price_is_tradeable(ph)
 
+    @staticmethod
+    def _rule_disabled_label_tag(rule) -> str:
+        """禁用状态标签前缀：手动禁用只显示「已禁用」；生成任务自动禁用附简要原因。"""
+        reason = str(rule.get("disabled_reason") or "").strip()
+        return f"已禁用-{reason}" if reason else "已禁用"
+
     def _add_rule_price_points(self, price_points):
         """从规则列表生成价格点
         返回网格规则的点列表，用于绘制连接线
@@ -11305,7 +11315,7 @@ class StockChartWidget(QWidget):
                     if str(rule.get("halt_reason") or "").strip() == "open_gain":
                         rule_name = f"[已停止-昨收涨幅超限] {rule_name_with_time}"
                     else:
-                        rule_name = f"[已禁用] {rule_name_with_time}"
+                        rule_name = f"[{self._rule_disabled_label_tag(rule)}] {rule_name_with_time}"
                 else:
                     rule_name = rule_name_with_time
             else:
@@ -11352,7 +11362,7 @@ class StockChartWidget(QWidget):
                     if str(rule.get("halt_reason") or "").strip() == "open_gain":
                         rule_name = f"[已停止-昨收涨幅超限] {rule_name}"
                     else:
-                        rule_name = f"[已禁用] {rule_name}"
+                        rule_name = f"[{self._rule_disabled_label_tag(rule)}] {rule_name}"
                 elif bool(rule.get("cash_wait_active")):
                     rem = rule.get("remaining_volume")
                     got = rule.get("filled_volume_accum") or 0

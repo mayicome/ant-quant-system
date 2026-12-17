@@ -20,6 +20,18 @@ CFG = json.loads(r"""___CFG_JSON___""")
 PREFIX = CFG.get("result_prefix") or "ANT_MZ1_BT|"
 # ===========================
 
+# 高价腿闸门默认值（与实盘 strategy_mz1_highleg_only 的 HIGH_LEG_GATE_RATIO 同口径）：
+#   高价腿触发价 / 选股日收盘价 < 该值 → 本票整票不买，且本选股周期内永久放弃
+#   （后续交易日比值回升也不再挂）；0 = 不判断。
+#   CFG.high_leg_gate_ratio 显式给出时以 CFG 为准。
+HIGH_LEG_GATE_RATIO_DEFAULT = 0.957
+
+# 开盘砸穿默认值（与实盘 OPEN_GAP_BREAK_PCT 同口径）：
+#   触发线 = MA10 / MA20 触发价的高者；开盘价 <= 触发线 × (1 - 该值) → 整票不买，
+#   且本选股周期内永久放弃。0.04 = 4%，0 = 不判断。
+#   CFG.open_gap_break_pct 显式给出时以 CFG 为准。
+OPEN_GAP_BREAK_PCT_DEFAULT = 0.04
+
 
 def _ensure_unicodedata():
     try:
@@ -606,6 +618,24 @@ def _ma_from_daily(closes, idx, period):
     return sum(vals) / float(period)
 
 
+def _ma_intersection_price(closes, idx, period):
+    """「跌破 MA(N)」的临界价 —— 与实盘口径一致。
+
+    实盘触发价取行情字段「10日」「20日」，由
+    key_price_calculator._calculate_ma_intersection_price() 计算，
+    其中 days_needed = period - 1，即前 N-1 个收盘均值。
+
+    数学依据：若当日价 P 使 MA(N) = (S_{N-1} + P) / N，
+    则 P < MA(N) ⟺ P < S_{N-1} / (N-1)。
+    所以「前 N-1 个收盘均值」就是盘前即可固定的跌破临界价。
+
+    例：MA10 → 前 9 个收盘均值；MA20 → 前 19 个。
+    （不要传 N —— 那是 N 日均线本身，不是跌破临界价。）
+    """
+    n = max(2, int(period or 10))
+    return _ma_from_daily(closes, idx, n - 1)
+
+
 def _parse_hms(s):
     """HH:mm or HH:mm:ss -> (h,m,sec) or None."""
     s = str(s or "").strip()
@@ -807,14 +837,16 @@ def _open_by_ymd(ContextInfo, full_code, daily_start, end_s):
 
 
 def _daily_maps(ContextInfo, full_code, daily_start, end_s):
-    """Return (ymds_ord, closes_ord, low_by_ymd) ascending by ymd."""
+    """Return (ymds_ord, closes_ord, low_by_ymd, open_by_ymd) ascending by ymd."""
     daily, err = _get_market(ContextInfo, full_code, "1d", daily_start, end_s)
     d_times = _series(daily, "time", "stamp")
     d_close = _series(daily, "close", "Close", "lastPrice")
     d_low = _series(daily, "low", "Low")
+    d_open = _series(daily, "open", "Open", "openPrice", "open_price")
     d_ymd = _as_ymd_list(d_times)
     close_by_ymd = {}
     low_by_ymd = {}
+    open_by_ymd = {}
     for i, y in enumerate(d_ymd):
         if not y:
             continue
@@ -828,9 +860,14 @@ def _daily_maps(ContextInfo, full_code, daily_start, end_s):
                 low_by_ymd[y] = float(d_low[i])
             except Exception:
                 pass
+        if i < len(d_open):
+            try:
+                open_by_ymd[y] = float(d_open[i])
+            except Exception:
+                pass
     ymds_ord = sorted(close_by_ymd.keys())
     closes_ord = [close_by_ymd[y] for y in ymds_ord]
-    return ymds_ord, closes_ord, low_by_ymd, err, daily
+    return ymds_ord, closes_ord, low_by_ymd, open_by_ymd, err, daily
 
 
 def _idx_before_ymd(ymds_ord, ymd):
@@ -871,6 +908,162 @@ def _already_touched_leg(ymds_ord, closes_ord, low_by_ymd, sel_d, entry_window, 
     return False
 
 
+def _selection_close_price_ord(ymds_ord, closes_ord, sel_d):
+    """选股日（或之前最后一个交易日）收盘价；缺失返回 None（不拦截）。
+
+    注意：必须取「<= 选股日」的最后一根，不能用 _idx_before_ymd（它是严格小于，
+    选股日恰好是序列第一根时会返回 None → 闸门失效）。这里用 bisect_right-1。
+    """
+    if sel_d is None or not ymds_ord or not closes_ord:
+        return None
+    ymd = sel_d.strftime("%Y%m%d")
+    try:
+        from bisect import bisect_right
+        idx = bisect_right(ymds_ord, ymd) - 1
+    except Exception:
+        idx = -1
+        for i, y in enumerate(ymds_ord):
+            if y <= ymd:
+                idx = i
+            else:
+                break
+    if idx < 0 or idx >= len(closes_ord):
+        return None
+    try:
+        v = float(closes_ord[idx])
+    except Exception:
+        return None
+    return v if v > 0 else None
+
+
+def _gate_ever_blocked_ord(ymds_ord, closes_ord, sel_d, day, entry_window, from_t1, gate):
+    """挂单窗内是否曾出现「高价腿触发价 / 选股日收盘 < gate」。
+
+    范围 = max(窗口首日, 选股日次一交易日) ~ min(窗口末日, 当日)，含当日；
+    命中一次即认定本票本选股周期内已放弃（与实盘 _gate_ever_blocked 同口径）。
+    返回 (最早命中日 ymd, 该日比值) 或 None。
+    """
+    if not gate or float(gate) <= 0 or sel_d is None or day is None:
+        return None
+    sel_close = _selection_close_price_ord(ymds_ord, closes_ord, sel_d)
+    if not sel_close:
+        return None
+    e0, e1 = _entry_bounds(sel_d, entry_window, from_t1)
+    if e0 is None:
+        return None
+    last = day if day < e1 else e1
+    ymd_lo = e0.strftime("%Y%m%d")
+    ymd_hi = last.strftime("%Y%m%d")
+    for i, y in enumerate(ymds_ord):
+        if y < ymd_lo or y > ymd_hi:
+            continue
+        trig = []
+        if i >= 9:
+            t10 = _ma_intersection_price(closes_ord, i - 1, 10)
+            if t10 is not None and float(t10) > 0:
+                trig.append(float(t10))
+        if i >= 19:
+            t20 = _ma_intersection_price(closes_ord, i - 1, 20)
+            if t20 is not None and float(t20) > 0:
+                trig.append(float(t20))
+        if not trig:
+            continue
+        ratio = max(trig) / float(sel_close)
+        if ratio < float(gate):
+            return (y, ratio)
+    return None
+
+
+def _open_gap_blocked_ord(ymds_ord, closes_ord, open_by_ymd, sel_d, day,
+                          entry_window, from_t1, pct):
+    """挂单窗内是否出现「开盘价 <= 触发线 × (1 - pct)」。
+
+    触发线 = MA10 / MA20 触发价（前 9 / 前 19 个收盘均值）中的高者。
+    范围 = 窗口首日 ~ min(窗口末日, 当日)，含当日；命中即本选股周期内永久放弃。
+    返回 (最早命中日 ymd, 当日开盘, 当日触发线) 或 None。
+    """
+    if not pct or float(pct) <= 0 or sel_d is None or day is None or not open_by_ymd:
+        return None
+    e0, e1 = _entry_bounds(sel_d, entry_window, from_t1)
+    if e0 is None:
+        return None
+    last = day if day < e1 else e1
+    ymd_lo = e0.strftime("%Y%m%d")
+    ymd_hi = last.strftime("%Y%m%d")
+    for i, y in enumerate(ymds_ord):
+        if y < ymd_lo or y > ymd_hi:
+            continue
+        op = open_by_ymd.get(y)
+        if op is None or op <= 0:
+            continue
+        trig = []
+        if i >= 9:
+            t10 = _ma_intersection_price(closes_ord, i - 1, 10)
+            if t10 is not None and float(t10) > 0:
+                trig.append(float(t10))
+        if i >= 19:
+            t20 = _ma_intersection_price(closes_ord, i - 1, 20)
+            if t20 is not None and float(t20) > 0:
+                trig.append(float(t20))
+        if not trig:
+            continue
+        line = max(trig)
+        if float(op) <= line * (1.0 - float(pct)):
+            return (y, float(op), line)
+    return None
+
+
+def _high_leg_only_legs(legs, c6, filled, ymds_ord, closes_ord, low_by_ymd,
+                        sel_d, entry_window, from_t1, day, gate_ratio=0.0,
+                        open_by_ymd=None, open_gap_pct=0.0):
+    """「只买高价腿」——与实盘 strategy_mz1_highleg_only.run() 同口径。
+
+    判定只用「当日开盘前」的状态（filled 为跨日已成交腿；日线跌破看 day 之前）：
+      ① 任一腿已触发过（已成交 filled 或日线已跌破 already_touched）
+         → 后一腿全部 disable，不补票，返回空；
+      ② 两腿都从未触发（全新票）→ 只保留触发价更高的那条腿，低价腿 disable；
+         同价时保留靠前的腿（MA10）；
+      ③ 高价腿触发价 / 选股日收盘价 < gate_ratio → 整票不买，返回空（标 GATE）。
+    """
+    triggered = []
+    for _lid, _mp, _ln, _per in legs:
+        lk = "%s:%s" % (c6, _lid)
+        if lk in filled:
+            triggered.append("%s(filled)" % _lid)
+            continue
+        if _already_touched_leg(
+            ymds_ord, closes_ord, low_by_ymd, sel_d, entry_window, from_t1, day, _per
+        ):
+            triggered.append("%s(already_touched)" % _lid)
+    if triggered:
+        return (), triggered
+    cand = [t for t in legs if t[1] is not None and float(t[1]) > 0]
+    if cand and float(gate_ratio or 0) > 0:
+        # 回溯挂单窗内每一天：只要历史上被拦过一次，本选股周期内就不再考虑
+        hit = _gate_ever_blocked_ord(
+            ymds_ord, closes_ord, sel_d, day, entry_window, from_t1, gate_ratio
+        )
+        if hit:
+            return (), ["GATE:%s:%.4f<%.4f" % (
+                hit[0], hit[1], float(gate_ratio))]
+    if cand and float(open_gap_pct or 0) > 0:
+        # 开盘价直接砸穿触发线 N% 以上 → 整票不买，且本选股周期内永久放弃
+        hit_g = _open_gap_blocked_ord(
+            ymds_ord, closes_ord, open_by_ymd, sel_d, day, entry_window, from_t1,
+            open_gap_pct,
+        )
+        if hit_g:
+            return (), ["OPEN_GAP:%s:%.2f<%.2f" % (
+                hit_g[0], hit_g[1], hit_g[2])]
+    if len(cand) >= 2:
+        best = cand[0]
+        for t in cand[1:]:
+            if float(t[1]) > float(best[1]):
+                best = t
+        return (best,), []
+    return tuple(cand), []
+
+
 def iter_backtest(ContextInfo):
     codes = list(CFG.get("codes") or [])
     sel_map = CFG.get("selection_date_by_code") or {}
@@ -887,6 +1080,22 @@ def iter_backtest(ContextInfo):
     trigger_mode = str(CFG.get("trigger_mode") or "ma").strip().lower()
     if trigger_mode != "open":
         trigger_mode = "ma"
+    # 只买高价腿：与实盘 enabled=False 同口径，见 _high_leg_only_legs
+    high_leg_only = bool(CFG.get("high_leg_only"))
+    # 高价腿闸门：缺省与实盘一致（0.957）；显式传 0 表示不判断
+    try:
+        hl_gate = float(CFG.get("high_leg_gate_ratio", HIGH_LEG_GATE_RATIO_DEFAULT))
+    except (TypeError, ValueError):
+        hl_gate = float(HIGH_LEG_GATE_RATIO_DEFAULT)
+    if hl_gate < 0:
+        hl_gate = 0.0
+    # 开盘砸穿：缺省与实盘一致（0.04 = 4%）；显式传 0 表示不判断
+    try:
+        gap_pct = float(CFG.get("open_gap_break_pct", OPEN_GAP_BREAK_PCT_DEFAULT))
+    except (TypeError, ValueError):
+        gap_pct = float(OPEN_GAP_BREAK_PCT_DEFAULT)
+    if gap_pct < 0:
+        gap_pct = 0.0
     from_t1 = bool(CFG.get("from_t1", True))
     run_start_hms = _parse_hms(CFG.get("strategy_run_start_time") or "09:30")
     run_end_hms = _parse_hms(CFG.get("strategy_run_end_time") or "15:00")
@@ -1069,7 +1278,7 @@ def iter_backtest(ContextInfo):
 
     filled = set(str(x) for x in (CFG.get("filled_legs") or []) if x)
     trades = []
-    skip = {"no_ma": 0, "no_last": 0, "no_break": 0, "no_vol": 0, "days_checked": 0, "already": 0, "out_window": 0}
+    skip = {"no_ma": 0, "no_last": 0, "no_break": 0, "no_vol": 0, "days_checked": 0, "already": 0, "out_window": 0, "high_leg_off": 0, "gate_off": 0, "gate_dropped": 0, "open_gap_off": 0}
     # generation_time kept in CFG/START; trigger uses run_start/run_end only (align local simulator).
     _ = gen_hms
 
@@ -1088,10 +1297,10 @@ def iter_backtest(ContextInfo):
     def _ensure_daily(full_code):
         if full_code in daily_cache:
             return daily_cache[full_code]
-        ymds_ord, closes_ord, low_by_ymd, err, _daily = _daily_maps(
+        ymds_ord, closes_ord, low_by_ymd, open_by_ymd, err, _daily = _daily_maps(
             ContextInfo, full_code, daily_start, end_s
         )
-        daily_cache[full_code] = (ymds_ord, closes_ord, low_by_ymd, err)
+        daily_cache[full_code] = (ymds_ord, closes_ord, low_by_ymd, open_by_ymd, err)
         return daily_cache[full_code]
 
     if use_daily_pools:
@@ -1122,11 +1331,12 @@ def iter_backtest(ContextInfo):
                     skip["out_window"] += 1
                     continue
 
-                ymds_ord, closes_ord, low_by_ymd, err = _ensure_daily(full_code)
+                ymds_ord, closes_ord, low_by_ymd, open_by_ymd, err = _ensure_daily(full_code)
                 ymd = day.strftime("%Y%m%d")
                 idx = _idx_before_ymd(ymds_ord, ymd)
-                ma10 = _ma_from_daily(closes_ord, idx, 10)
-                ma20 = _ma_from_daily(closes_ord, idx, 20)
+                # 跌破临界价 = 前 N-1 个收盘均值（与实盘行情字段「10日/20日」同口径）
+                ma10 = _ma_intersection_price(closes_ord, idx, 10)
+                ma20 = _ma_intersection_price(closes_ord, idx, 20)
 
                 tick, terr = _get_market(ContextInfo, full_code, "tick", ymd, ymd)
                 if terr or _nrows(tick) <= 0:
@@ -1146,6 +1356,24 @@ def iter_backtest(ContextInfo):
                         ("MA10", ma10, leg_ma10, 10),
                         ("MA20", ma20, leg_ma20, 20),
                     )
+                    if high_leg_only:
+                        # 与实盘 enabled 同口径：只用当日开盘前的触发历史判定
+                        legs, _hl_trig = _high_leg_only_legs(
+                            legs, c6, filled, ymds_ord, closes_ord, low_by_ymd,
+                            sel_d, entry_window, from_t1, day, gate_ratio=hl_gate,
+                            open_by_ymd=open_by_ymd, open_gap_pct=gap_pct,
+                        )
+                        if not legs:
+                            if _hl_trig and str(_hl_trig[0]).startswith("GATE:"):
+                                if str(_hl_trig[0]).split(":")[1] == ymd:
+                                    skip["gate_off"] += 1
+                                else:
+                                    skip["gate_dropped"] += 1
+                            elif _hl_trig and str(_hl_trig[0]).startswith("OPEN_GAP:"):
+                                skip["open_gap_off"] += 1
+                            else:
+                                skip["high_leg_off"] += 1
+                            continue
                 for leg, ma_px, leg_name, ma_period in legs:
                     key = "%s:%s" % (c6, leg)
                     if key in filled:
@@ -1197,15 +1425,16 @@ def iter_backtest(ContextInfo):
             if e0 is None:
                 e0, e1 = start_d, end_d
 
-            ymds_ord, closes_ord, low_by_ymd, err = _ensure_daily(full_code)
+            ymds_ord, closes_ord, low_by_ymd, open_by_ymd, err = _ensure_daily(full_code)
             for day in days:
                 yield
                 if day < e0 or day > e1:
                     continue
                 ymd = day.strftime("%Y%m%d")
                 idx = _idx_before_ymd(ymds_ord, ymd)
-                ma10 = _ma_from_daily(closes_ord, idx, 10)
-                ma20 = _ma_from_daily(closes_ord, idx, 20)
+                # 跌破临界价 = 前 N-1 个收盘均值（与实盘行情字段「10日/20日」同口径）
+                ma10 = _ma_intersection_price(closes_ord, idx, 10)
+                ma20 = _ma_intersection_price(closes_ord, idx, 20)
 
                 tick, terr = _get_market(ContextInfo, full_code, "tick", ymd, ymd)
                 if terr or _nrows(tick) <= 0:
@@ -1225,6 +1454,24 @@ def iter_backtest(ContextInfo):
                         ("MA10", ma10, leg_ma10, 10),
                         ("MA20", ma20, leg_ma20, 20),
                     )
+                    if high_leg_only:
+                        # 与实盘 enabled 同口径：只用当日开盘前的触发历史判定
+                        legs, _hl_trig = _high_leg_only_legs(
+                            legs, c6, filled, ymds_ord, closes_ord, low_by_ymd,
+                            sel_d, entry_window, from_t1, day, gate_ratio=hl_gate,
+                            open_by_ymd=open_by_ymd, open_gap_pct=gap_pct,
+                        )
+                        if not legs:
+                            if _hl_trig and str(_hl_trig[0]).startswith("GATE:"):
+                                if str(_hl_trig[0]).split(":")[1] == ymd:
+                                    skip["gate_off"] += 1
+                                else:
+                                    skip["gate_dropped"] += 1
+                            elif _hl_trig and str(_hl_trig[0]).startswith("OPEN_GAP:"):
+                                skip["open_gap_off"] += 1
+                            else:
+                                skip["high_leg_off"] += 1
+                            continue
                 for leg, ma_px, leg_name, ma_period in legs:
                     key = "%s:%s" % (c6, leg)
                     if key in filled:

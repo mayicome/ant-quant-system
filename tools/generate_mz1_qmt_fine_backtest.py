@@ -171,6 +171,9 @@ def cmd_generate(args: argparse.Namespace) -> int:
         min_order_amount=min_order,
         rise_percent=rise,
         from_t1=from_t1,
+        high_leg_only=bool(getattr(args, "high_leg_only", False)),
+        high_leg_gate_ratio=float(getattr(args, "high_leg_gate", 0.957)),
+        open_gap_break_pct=float(getattr(args, "open_gap_break", 0.04)),
     )
     also_watch = not bool(getattr(args, "no_watch", False))
     out = write_qmt_strategy_file(
@@ -191,6 +194,9 @@ def cmd_generate(args: argparse.Namespace) -> int:
         "end": cr.end.isoformat(),
         "n_codes": len(set(codes)),
         "entry_window": entry_w,
+        "high_leg_only": bool(getattr(args, "high_leg_only", False)),
+        "high_leg_gate": float(getattr(args, "high_leg_gate", 0.957)),
+        "open_gap_break": float(getattr(args, "open_gap_break", 0.04)),
         "result_prefix": RESULT_PREFIX,
         "clamp": cr.reason,
         "dropped_selection_days": cr.dropped_selection_days,
@@ -247,6 +253,23 @@ def main():
     ap.add_argument("--entry-window", type=int, default=0)
     ap.add_argument("--amount", type=float, default=0)
     ap.add_argument("--no-from-t1", action="store_true")
+    ap.add_argument(
+        "--high-leg-only",
+        action="store_true",
+        help="只买高价腿：任一腿已触发过则全不挂；全新票只挂触发价高的那条（与实盘 enabled 同口径）",
+    )
+    ap.add_argument(
+        "--high-leg-gate",
+        type=float,
+        default=0.957,
+        help="高价腿闸门：高价腿/选股日收盘 < 该值则整票不买（与实盘 HIGH_LEG_GATE_RATIO 同口径；0=不判断）",
+    )
+    ap.add_argument(
+        "--open-gap-break",
+        type=float,
+        default=0.04,
+        help="开盘砸穿：开盘价 <= 触发线×(1-该值) 则整票不买（与实盘 OPEN_GAP_BREAK_PCT 同口径；0=不判断）",
+    )
     ap.add_argument("--out", default="", help="输出策略 py 或 ingest json")
     ap.add_argument("--no-watch", action="store_true", help="不写 userdata watch current.py")
     ap.add_argument("--ingest", default="", help="解析 FormulaOutput 日志")

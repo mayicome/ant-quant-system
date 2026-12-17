@@ -8,12 +8,15 @@
 
 import json
 import os
+import threading
 from datetime import date, datetime, timedelta, time as dt_time
 from typing import Optional, Any, List, Set, Tuple
 import pandas as pd
 
-# 关键价/昨收从「当日复盘基准」切换为「次日布局基准」的时刻（默认 16:00，便于 15:00–16:00 复盘）
-REFERENCE_SWITCH_TIME = dt_time(16, 0)
+# 关键价/昨收从「当日复盘基准」切换为「次日布局基准」的时刻。
+# 16:30：盘后日线流水线约 16:06 才把当日 K 线全部写完，留足余量后再切次日基准，
+# 避免 16:00 整点切换把未写完的旧收盘锁进缓存。
+REFERENCE_SWITCH_TIME = dt_time(16, 30)
 
 
 # 交易日历缓存（避免重复获取）
@@ -31,6 +34,9 @@ _calendar_build_failed_on: Optional[date] = None
 _warning_printed = False
 # 成功标志（避免重复打印成功信息）
 _success_printed = False
+# 新浪日历后台刷新：同一自然日只启动一次（低频、不阻塞调用方）
+_sina_bg_refresh_on: Optional[date] = None
+_sina_bg_lock = threading.Lock()
 
 
 def _safe_print(msg: str) -> None:
@@ -111,6 +117,24 @@ def _load_disk_trade_dates() -> Set[date]:
         return set()
 
 
+def _disk_calendar_saved_on() -> Optional[date]:
+    """磁盘日历是哪天写回的。今天已写回 = 无需再联网刷新。"""
+    for cand in _calendar_disk_candidates():
+        try:
+            if not (cand and os.path.isfile(cand)):
+                continue
+            with open(cand, "r", encoding="utf-8") as f:
+                payload = json.load(f)
+            raw = payload.get("saved_on") if isinstance(payload, dict) else None
+            s = str(raw or "").strip()[:10]
+            if len(s) == 10 and s[4] == "-" and s[7] == "-":
+                return datetime.strptime(s, "%Y-%m-%d").date()
+            return None
+        except Exception:
+            continue
+    return None
+
+
 def _save_disk_trade_dates(dates: Set[date]) -> None:
     if not dates:
         return
@@ -121,13 +145,42 @@ def _save_disk_trade_dates(dates: Set[date]) -> None:
             "saved_on": date.today().isoformat(),
             "dates": [d.isoformat() for d in sorted(dates)],
         }
-        with open(path, "w", encoding="utf-8") as f:
+        # 后台刷新线程可能与主线程的读取并发，用临时文件 + os.replace 原子替换，
+        # 避免读到写了一半的 json。
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False)
+        os.replace(tmp, path)
     except Exception:
         pass
 
 
-def _fetch_sina_trade_dates_blocking() -> Set[date]:
+def _inject_akshare_request_timeout(timeout_sec: float) -> None:
+    """给 akshare 的 requests.get 注入 timeout（只替换 akshare 子模块引用的名字）。
+
+    akshare 的 tool_trade_date_hist_sina 内部是 requests.get(url)，**不带 timeout**，
+    网络挂住时该请求永不返回。不动全局 requests 模块，避免影响交易系统里其它网络调用。
+    若 akshare 内部结构变化导致失败，调用方的 daemon 线程超时仍会兜底。
+    """
+    try:
+        import requests as _rq
+        import akshare.tool.trade_date_hist as _hist  # type: ignore
+
+        class _BoundRequests:
+            def get(self, url, *args, **kwargs):
+                kwargs.setdefault("timeout", float(timeout_sec))
+                return _rq.get(url, *args, **kwargs)
+
+            def __getattr__(self, name):
+                return getattr(_rq, name)
+
+        # 只改 akshare 该子模块引用的名字，不影响其它模块/线程里的 requests
+        _hist.requests = _BoundRequests()  # type: ignore
+    except Exception:
+        pass
+
+
+def _fetch_sina_trade_dates_blocking(timeout_sec: float = 5.0) -> Set[date]:
     """经当前环境代理拉新浪交易日历（akshare）；调用方负责超时。"""
     try:
         from utils.http_ipv4 import prefer_ipv4
@@ -137,6 +190,7 @@ def _fetch_sina_trade_dates_blocking() -> Set[date]:
     def _do() -> Set[date]:
         import akshare as ak
 
+        _inject_akshare_request_timeout(timeout_sec)
         if hasattr(ak, "tool_trade_date_hist_sina"):
             trade_date_df = ak.tool_trade_date_hist_sina()
         elif hasattr(ak, "tool") and hasattr(ak.tool, "trade_date_hist_sina"):
@@ -162,17 +216,30 @@ def _fetch_sina_trade_dates_blocking() -> Set[date]:
 
 
 def _fetch_sina_trade_dates(timeout_sec: float = 5.0) -> Set[date]:
-    """拉新浪交易日历；默认短超时，避免盘后 GUI 卡死数分钟。"""
-    import concurrent.futures
+    """拉新浪交易日历；真超时，绝不阻塞调用方。
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        fut = pool.submit(_fetch_sina_trade_dates_blocking)
+    不用 ThreadPoolExecutor：它的 with/__exit__ 会 shutdown(wait=True)，
+    fut.result(timeout=...) 超时后仍要等后台线程结束；且池线程非 daemon，
+    解释器退出时也会被等待。改用 daemon 线程 + join(timeout)，超时立即返回。
+    """
+    box: dict = {}
+
+    def _worker() -> None:
         try:
-            return fut.result(timeout=float(timeout_sec))
-        except concurrent.futures.TimeoutError as exc:
-            raise TimeoutError(
-                f"新浪交易日历超时（>{timeout_sec}s）"
-            ) from exc
+            box["v"] = _fetch_sina_trade_dates_blocking(float(timeout_sec))
+        except BaseException as exc:  # noqa: BLE001 - 原样抛回调用方
+            box["e"] = exc
+
+    th = threading.Thread(
+        target=_worker, daemon=True, name="sina-trade-calendar-fetch"
+    )
+    th.start()
+    th.join(float(timeout_sec))
+    if th.is_alive():
+        raise TimeoutError(f"新浪交易日历超时（>{timeout_sec}s）")
+    if "e" in box:
+        raise box["e"]
+    return box.get("v") or set()
 
 
 def _apply_trade_dates(
@@ -198,15 +265,44 @@ def _apply_trade_dates(
     return True
 
 
+def _start_bg_sina_refresh(today: date) -> None:
+    """本地日历可用但不是今天写回时，后台低频刷新一次；主线程不等。
+
+    只写磁盘、不动内存缓存（避免与主线程并发改 _trade_date_cache），
+    新日历在下次进程启动或缓存失效时自然生效。
+    """
+    global _sina_bg_refresh_on
+    with _sina_bg_lock:
+        if _sina_bg_refresh_on == today:
+            return
+        _sina_bg_refresh_on = today
+
+    def _worker() -> None:
+        try:
+            dates = _fetch_sina_trade_dates_blocking(timeout_sec=8.0)
+            if dates:
+                _save_disk_trade_dates(dates)
+        except BaseException:
+            pass
+
+    threading.Thread(
+        target=_worker, daemon=True, name="trade-calendar-bg-refresh"
+    ).start()
+
+
 def _build_trade_date_cache(cache_start: date, cache_end: date, today: date) -> bool:
     """从本地 trade_calendar.json / 新浪构建交易日历缓存，成功返回 True。
 
-    优先本地（秒级），再短超时刷新新浪；避免盘后 GUI 卡在 akshare 数分钟。
+    本地日历已覆盖今天 → 直接返回，零网络（原来每次新进程都同步 import akshare +
+    拉新浪，网络挂住时把盘后批跑「解析目标交易日」卡死）。
+    - 今天写回的文件：纯本地快路径；
+    - 隔夜文件：后台 daemon 线程低频刷新，主线程立即返回；
+    - 本地不可用/已过期：才同步拉一次，且有真超时保护。
     不再使用 xtdata.get_trading_dates（大 QMT 侧不可靠）。
     """
     global _trade_date_cache, _cache_date_range, _cache_built_on, _warning_printed, _success_printed
 
-    # 1) 本地磁盘缓存（快路径）
+    # 1) 本地磁盘缓存
     local_ok = False
     disk_dates = _load_disk_trade_dates()
     if disk_dates and _apply_trade_dates(
@@ -214,7 +310,14 @@ def _build_trade_date_cache(cache_start: date, cache_end: date, today: date) -> 
     ):
         local_ok = True
 
-    # 2) 新浪短超时刷新（成功则写回磁盘）
+    if local_ok and _cache_covers_today(today):
+        if _disk_calendar_saved_on() == today:
+            return True  # 今天已刷新过：不再联网
+        _start_bg_sina_refresh(today)  # 隔夜文件：后台刷新，不等
+        return True
+    # 本地日历已过期（最大交易日 < 今天）或不可用 → 仍需同步刷新一次
+
+    # 2) 新浪刷新（仅在本地不可用/过期时同步；超时不会卡住调用方）
     e_ak: Optional[BaseException] = None
     try:
         sina_dates = _fetch_sina_trade_dates(timeout_sec=5.0)
@@ -529,7 +632,7 @@ def get_layout_basis_status(
         )
 
     if is_after_reference_switch(check_dt):
-        # 交易日 ≥16:00，或逻辑上已切次日
+        # 交易日已过 REFERENCE_SWITCH_TIME（16:30），或逻辑上已切次日
         return (
             "next_day",
             "次日准备 · 昨收=今日收盘",

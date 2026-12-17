@@ -253,6 +253,7 @@ def _rule_content_key(rule: Dict[str, Any]) -> str:
         "executed_endpoint",
         "scheduled_clear_executed",
         "enabled",
+        "disabled_reason",
         "cage_entered",
         "early_order",
     ):
@@ -505,13 +506,21 @@ def _make_rule_dict(
                         out["no_new_high_days"] = nv
                 except (TypeError, ValueError):
                     pass
+        # 生成任务时带上的禁用原因，透传到规则字典供图表节点标签显示；
+        # 仅禁用且原因非空时落盘，避免污染规则去重键与 QMT 武装会话签名。
+        if out.get("enabled") is False:
+            _dr = str(intent.get("disabled_reason") or "").strip()
+            if _dr:
+                out["disabled_reason"] = _dr
         return out
 
     if rule_type == "breakthrough_buy":
         out = {
             "id": rule_id,
             "type": "breakthrough_buy",
-            "enabled": True,
+            # 支持策略生成"禁用意图"（如开盘溢价过高）：enabled=False 的规则不参与执行，
+            # 但保留在规则表里供图表显示 [已禁用-<disabled_reason>] 标签。普通意图仍默认 True。
+            "enabled": bool(intent.get("enabled", True)),
             "name": intent.get("name") or "突破买入",
             "price": f("price"),
             "volume": i("volume"),

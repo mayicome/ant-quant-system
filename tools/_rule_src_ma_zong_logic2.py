@@ -539,7 +539,15 @@ def _board_top_hit(stock_code, sectors, bundle):
     show_n = int(BOARD_SHOW_TOP_N)
     cond_n_ind = int(BOARD_TOP_N_INDUSTRY)
     cond_n_con = int(BOARD_TOP_N_CONCEPT)
+    # 与 _best_owned_board 保持一致：非产业属性标签不参与命中/最佳板块/条件判定
+    try:
+        from utils.em_board_exclude import is_excluded_em_board as _is_excluded_board_tag
+    except Exception:
+        def _is_excluded_board_tag(_n):
+            return False
     for t in tags:
+        if _is_excluded_board_tag(t):
+            continue
         for rk, kind in ((ind_rank.get(t), "行业"), (con_rank.get(t), "概念")):
             if rk is None:
                 continue

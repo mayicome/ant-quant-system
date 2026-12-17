@@ -87,7 +87,7 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtNetwork import QLocalServer, QLocalSocket
 from PyQt5.QtGui import QIcon, QFontMetrics, QTextCursor
-from PyQt5.QtCore import Qt, QSize, pyqtSignal, QDate, QTime, QDateTime, QTimer
+from PyQt5.QtCore import Qt, QSize, pyqtSignal, QObject, QThread, QDate, QTime, QDateTime, QTimer
 
 from config.strategy_config import (
     StrategyConfig,
@@ -1729,6 +1729,68 @@ class StrategyListWidget(QListWidget):
             self.strategy_rename_requested.emit(sid)
 
 
+class DailyCoarseBacktestWorker(QObject):
+    """日线粗回测后台线程：复用 tools/run_breakout_daily_backtest.py 的 run_job。
+
+    界面的「日线粗回测」按钮组装命令行参数，本对象在工作线程里执行，
+    stdout 逐行通过 line 信号回传主线程显示，结束后 finished 带回结果。
+    """
+
+    line = pyqtSignal(str)
+    finished = pyqtSignal(object)
+
+    def __init__(self, argv: Optional[List[str]] = None):
+        super().__init__()
+        self._argv = list(argv or [])
+
+    def run(self) -> None:
+        import importlib.util
+        import traceback
+
+        class _LineSink:
+            """把 print 的零散 write 拼成整行再 emit，避免半行刷屏。"""
+
+            def __init__(self, emit):
+                self._emit = emit
+                self._buf = ""
+
+            def write(self, text):
+                self._buf += str(text)
+                while "\n" in self._buf:
+                    ln, self._buf = self._buf.split("\n", 1)
+                    if ln.strip():
+                        self._emit(ln.rstrip())
+
+            def flush(self):
+                if self._buf.strip():
+                    self._emit(self._buf.rstrip())
+                    self._buf = ""
+
+        sink = _LineSink(self.line.emit)
+        try:
+            _cli_path = os.path.join(
+                os.path.dirname(_APP_DIR), "tools", "run_breakout_daily_backtest.py"
+            )
+            spec = importlib.util.spec_from_file_location(
+                "_daily_coarse_backtest_cli", _cli_path
+            )
+            if spec is None or spec.loader is None:
+                raise RuntimeError("无法加载日线粗回测脚本：%s" % _cli_path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            with redirect_stdout(sink):
+                info = mod.run_job(self._argv)
+            sink.flush()
+            self.finished.emit({"ok": True, "info": info or {}})
+        except SystemExit as e:
+            sink.flush()
+            self.finished.emit({"ok": False, "error": str(e) or "参数/数据校验未通过"})
+        except Exception as e:
+            sink.flush()
+            self.line.emit("[异常] %s" % traceback.format_exc().strip())
+            self.finished.emit({"ok": False, "error": "%s: %s" % (type(e).__name__, e)})
+
+
 class StrategyGeneratorMainWindow(QMainWindow):
     """量化策略生成系统主窗口（框架版 + 策略增删改）"""
 
@@ -1784,6 +1846,14 @@ class StrategyGeneratorMainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         """关闭窗口时释放临时订阅，避免大 QMT 继续按需同步数百只。"""
+        # 日线粗回测在后台线程跑；关窗前先请求退出，避免 QThread 被销毁时仍在运行
+        try:
+            _th = getattr(self, "_daily_coarse_thread", None)
+            if _th is not None and _th.isRunning():
+                _th.quit()
+                _th.wait(5000)
+        except Exception:
+            pass
         try:
             if self._uses_builtin_pool_watch():
                 from utils.strategy_pool_watch import clear_strategy_pool_watch
@@ -2077,6 +2147,8 @@ class StrategyGeneratorMainWindow(QMainWindow):
         self.pool_import_btn = QPushButton("导入…")
         self.pool_import_btn.setToolTip(
             "从选股文件并入本策略股票池；若含「选股日」列，会写入 selection_date_by_code。\n"
+            "与「批量导入选股文件」共用「设置」里的「只导入满足条件」：开启时只取\n"
+            "「满足条件=True」的行（文件缺该列会直接报错，不会退回全量导入）。\n"
             "同代码：仅窗口「进行中」保留原选股日；「已结束」「未开窗」则改用新选股日。\n"
             "已存在的代码不会重复添加，不清空现有股票。"
         )
@@ -2747,20 +2819,24 @@ class StrategyGeneratorMainWindow(QMainWindow):
         backtest_btn_row3s.addStretch()
         backtest_layout.addLayout(backtest_btn_row3s)
 
-        # 盘中买入冲高卖出 · 日线简化回测（无 tick / 无 QMT 探针）
+        # 通用日线回测（不读 tick）：选股文件 → 按当前策略代码/参数区设置买入 → 成交明细表
         backtest_btn_row3s2 = QHBoxLayout()
-        self.backtest_surge_daily_sell_btn = QPushButton("冲高卖出·日线回测…")
-        self.backtest_surge_daily_sell_btn.setToolTip(
-            "【盘中买入冲高卖出】用已接续的买入成交明细做日线简化卖出回测：\n"
-            "昨收+4/6/8% 当日 high 触价各约三分之一；持有末日剩余按收盘价清仓。\n"
-            "需先「从买入成交明细CSV接续…」或点本按钮后选 CSV。不依赖 tick/QMT 探针。"
+        self.backtest_daily_coarse_btn = QPushButton("日线回测…")
+        self.backtest_daily_coarse_btn.setToolTip(
+            "通用日线回测：选含「选股日」的选股文件，在选股日次一交易日建池、\n"
+            "同日日线 OHLC 撮合买入（不读 tick）。触发腿按策略代码的 USE_HIGH_AS_TRIGGER /\n"
+            "USE_BODY_HIGH_AS_TRIGGER 常量，单股金额取参数区。\n"
+            "当前选中策略若为突破买入类就用它，否则用默认突破买入配置。\n"
+            "只回测买入，结果填入下方「成交明细」表，用「导出成交明细(CSV)…」自行指定路径导出；\n"
+            "卖出请用卖出回测。"
         )
-        self.backtest_surge_daily_sell_btn.clicked.connect(self._on_run_surge_daily_sell_backtest)
-        self.backtest_surge_daily_sell_btn.setMinimumWidth(0)
-        self.backtest_surge_daily_sell_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        backtest_btn_row3s2.addWidget(self.backtest_surge_daily_sell_btn)
+        self.backtest_daily_coarse_btn.clicked.connect(self._on_run_daily_coarse_backtest)
+        self.backtest_daily_coarse_btn.setMinimumWidth(0)
+        self.backtest_daily_coarse_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        backtest_btn_row3s2.addWidget(self.backtest_daily_coarse_btn)
         backtest_btn_row3s2.addStretch()
         backtest_layout.addLayout(backtest_btn_row3s2)
+
 
         # 工具：合并买卖成交明细 → 各日选股收益汇总.xlsx
         self.merge_trades_group = QGroupBox("选股收益汇总（合并买卖成交明细）")
@@ -5204,6 +5280,7 @@ class StrategyGeneratorMainWindow(QMainWindow):
         entry_window = 1
         new_codes: List[str] = []
         sp: Dict[str, Any] = {}
+        only_meet = False
         try:
             if getattr(self, "param_entry_window_spin", None) is not None:
                 entry_window = max(1, int(self.param_entry_window_spin.value()))
@@ -5212,9 +5289,15 @@ class StrategyGeneratorMainWindow(QMainWindow):
 
             ext = os.path.splitext(path)[1].lower()
             if ext in (".xlsx", ".xls", ".csv"):
+                # 与「批量导入选股文件」共用同一套设置，避免单文件导入成为第二套口径
+                from batch_import_pool import load_batch_import_settings
+
+                only_meet = bool(
+                    load_batch_import_settings().get("only_meet_condition", True)
+                )
                 try:
                     by_day, strength_by_day, _hint = group_codes_and_clip_strength_by_selection_date(
-                        path
+                        path, only_meet_condition=only_meet
                     )
                     # 文件内同代码多日：进行中保留早的，已结束改用新的
                     incoming_dates = _resolve_selection_dates_by_code(
@@ -5235,7 +5318,10 @@ class StrategyGeneratorMainWindow(QMainWindow):
                                 merged_strength[c6] = meta
                     if merged_strength:
                         strength_note = f"；已写入 clip 强度 {len(merged_strength)} 只"
-                except ValueError:
+                except ValueError as e:
+                    # 「满足条件」相关失败绝不能退回全量解析，否则会把 False 行也导入
+                    if only_meet and "满足条件" in str(e):
+                        raise
                     codes = _parse_codes_from_file(path)
                     date_note = "；文件无选股日列，进度将显示「无选股日」"
             else:
@@ -5281,6 +5367,7 @@ class StrategyGeneratorMainWindow(QMainWindow):
             strength_note=strength_note,
             sp=sp,
             incoming_dates=incoming_dates,
+            extra_prefix="[只导入满足条件=True] " if only_meet else "",
         )
 
     def _merge_codes_into_strategy_pool(
@@ -8130,6 +8217,15 @@ class StrategyGeneratorMainWindow(QMainWindow):
             _mz1_trigger_mode = str(
                 getattr(m, "trigger_mode_for_strategy", lambda *_: "ma")(sid, name)
             )
+            _mz1_high_leg_only = bool(
+                getattr(m, "is_high_leg_only_strategy", lambda *_: False)(sid, name)
+            )
+            _mz1_hl_gate = float(
+                getattr(m, "high_leg_gate_ratio_for_strategy", lambda *_: 0.957)(sid, name)
+            )
+            _mz1_gap_pct = float(
+                getattr(m, "open_gap_break_pct_for_strategy", lambda *_: 0.04)(sid, name)
+            )
             src = m.build_qmt_strategy_source(
                 codes=codes,
                 selection_date_by_code=sel_map,
@@ -8141,6 +8237,9 @@ class StrategyGeneratorMainWindow(QMainWindow):
                 rise_percent=rise,
                 fill_mode=_mz1_fill_mode,
                 trigger_mode=_mz1_trigger_mode,
+                high_leg_only=_mz1_high_leg_only,
+                high_leg_gate_ratio=_mz1_hl_gate,
+                open_gap_break_pct=_mz1_gap_pct,
                 from_t1=from_t1,
                 strategy_generation_time=self._backtest_page_time_params()["strategy_generation_time"],
                 strategy_run_start_time=self._backtest_page_time_params()["strategy_run_start_time"],
@@ -10008,6 +10107,203 @@ class StrategyGeneratorMainWindow(QMainWindow):
         if path:
             edit.setText(path)
 
+    # ------------------------------------------------------------------ #
+    # 通用日线回测（选股文件 → 按当前策略买入 → 成交明细表，不读 tick）
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _daily_coarse_precheck(path: str) -> Dict[str, Any]:
+        """运行前核对选股文件的列、选股日与满足条件行数（不写任何文件）。"""
+        import pandas as pd
+
+        if path.lower().endswith((".xls", ".xlsx")):
+            df = pd.read_excel(path)
+        else:
+            df = pd.read_csv(path, encoding="utf-8-sig")
+        if df is None or getattr(df, "empty", True):
+            raise ValueError("选股文件为空")
+        cols = [str(c).strip() for c in df.columns]
+
+        def _find(cands: Tuple[str, ...]) -> str:
+            for c in cols:
+                for k in cands:
+                    if k == c or k in c:
+                        return c
+            return ""
+
+        c_date = _find(("选股日", "选股日期", "基准日", "date"))
+        c_code = _find(("股票代码", "证券代码", "代码", "code"))
+        c_meet = _find(("满足条件",))
+        if not c_date:
+            raise ValueError("缺「选股日」列，实际列：%s" % (cols[:8],))
+        if not c_code:
+            raise ValueError("缺「股票代码」列，实际列：%s" % (cols[:8],))
+        days = sorted({str(x)[:10] for x in df[c_date].dropna().tolist() if str(x)[:10]})
+        meet_n = 0
+        if c_meet:
+            _true = ("true", "1", "1.0", "是", "y", "yes", "t", "真", "满足")
+            meet_n = int(
+                df[c_meet].apply(lambda v: str(v).strip().lower() in _true).sum()
+            )
+        return {
+            "cols": cols,
+            "c_date": c_date,
+            "c_code": c_code,
+            "c_meet": c_meet,
+            "rows": int(len(df)),
+            "days": days,
+            "meet_n": meet_n,
+        }
+
+    @staticmethod
+    def _daily_coarse_row_to_trade(r: Dict[str, Any]) -> Dict[str, Any]:
+        """把日线买入明细行映射成下方「成交明细」表用的标准键。"""
+        entry_day = str(r.get("买入日") or "")
+        kind = str(r.get("入场方式") or "")
+        return {
+            "date": entry_day,
+            "time": "09:30" if kind.startswith("开盘") else "10:00",
+            "code": str(r.get("代码") or ""),
+            "stock_name": str(r.get("名称") or ""),
+            "选股日": str(r.get("选股日") or ""),
+            "side": "buy",
+            "price": r.get("成交价", ""),
+            "volume": r.get("数量", ""),
+            "amount": r.get("成交额", ""),
+            "position_after": "",
+            "rule_name": str(r.get("规则名") or ""),
+            "leg_key": str(r.get("腿") or ""),
+            "trigger_info": str(r.get("撮合说明") or ""),
+            "start_date": entry_day,
+            "end_date": entry_day,
+        }
+
+    def _on_run_daily_coarse_backtest(self):
+        # 与「批量回测(选股文件)」同一套文件选择
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择含「选股日」的选股结果文件",
+            "",
+            "Excel (*.xlsx *.xls);;CSV (*.csv);;所有文件 (*.*)",
+        )
+        if not path:
+            return
+        try:
+            info = self._daily_coarse_precheck(path)
+        except Exception as e:
+            QMessageBox.critical(self, "选股文件检查失败", "%s: %s" % (type(e).__name__, e))
+            return
+        all_rows = not info["c_meet"]
+        days = info["days"] or []
+        day_txt = "%d 个：%s ~ %s" % (len(days), days[0], days[-1]) if days else "0 个"
+        day_warn = ""
+        if len(days) <= 1:
+            day_warn = (
+                "\n（注意）文件内只有 1 个选股日：回测按「选股日」列分组、不看文件名，"
+                "多日请在选股程序用「起/止选股日」区间一次生成。"
+            )
+        # 用当前选中策略（仅突破买入类适用日线撮合），否则回退默认突破买入配置
+        sid = (self._get_selected_strategy_id() or "").strip()
+        default_path = os.path.join(
+            _APP_DIR, "config", "strategies", "strategy_6c921e14.json"
+        )
+        strategy_path = ""
+        if sid:
+            _p = os.path.join(_APP_DIR, "config", "strategies", "%s.json" % sid)
+            if os.path.isfile(_p):
+                try:
+                    with open(_p, "r", encoding="utf-8") as fh:
+                        _d = json.load(fh)
+                    _sp = _d.get("strategy_params") or {}
+                    if (
+                        "use_high_as_trigger" in _sp
+                        or "use_body_high_as_trigger" in _sp
+                        or "breakthrough_buy" in str(_d.get("strategy_code") or "")
+                    ):
+                        strategy_path = _p
+                except Exception:
+                    pass
+        _cfg_path = strategy_path or default_path
+        try:
+            with open(_cfg_path, "r", encoding="utf-8") as fh:
+                sname = str(json.load(fh).get("name") or os.path.basename(_cfg_path))
+        except Exception:
+            sname = os.path.basename(_cfg_path)
+        msg = (
+            "选股文件：%s\n"
+            "总行数：%d；满足条件=True：%d 行%s\n"
+            "选股日：%s%s\n"
+            "使用策略：%s（按该策略代码/参数区设置）\n"
+            "口径：在选股日次一交易日建池、同日日线 OHLC 撮合买入；只回测买入。\n"
+            "结果填入下方「成交明细」表，请用「导出成交明细(CSV)…」自行指定路径导出。\n\n确认运行？"
+            % (
+                os.path.basename(path),
+                info["rows"],
+                info["meet_n"],
+                "（文件无「满足条件」列，全部行入池）" if all_rows else "",
+                day_txt,
+                day_warn,
+                sname,
+            )
+        )
+        ok = QMessageBox.question(
+            self, "确认日线回测", msg, QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes
+        )
+        if ok != QMessageBox.Yes:
+            return
+
+        argv = ["--file", path, "--no-returns", "--no-write"]
+        if strategy_path:
+            argv += ["--strategy", strategy_path]
+        if all_rows:
+            argv += ["--all-rows"]
+
+        self.backtest_result_text.setPlainText("[日线回测] " + " ".join(argv))
+        self.backtest_daily_coarse_btn.setEnabled(False)
+        try:
+            QApplication.processEvents()
+        except Exception:
+            pass
+        thread = QThread(self)
+        worker = DailyCoarseBacktestWorker(argv)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.line.connect(self._on_daily_coarse_line)
+        worker.finished.connect(self._on_daily_coarse_finished)
+        worker.finished.connect(thread.quit)
+        thread.finished.connect(thread.deleteLater)
+        self._daily_coarse_worker = worker
+        self._daily_coarse_thread = thread
+        thread.start()
+
+    def _on_daily_coarse_line(self, text: str):
+        try:
+            self.backtest_result_text.appendPlainText(str(text))
+        except Exception:
+            pass
+
+    def _on_daily_coarse_finished(self, payload):
+        self.backtest_daily_coarse_btn.setEnabled(True)
+        p = payload if isinstance(payload, dict) else {}
+        if not p.get("ok"):
+            err = str(p.get("error") or "未知错误")
+            self.backtest_result_text.appendPlainText("[失败] " + err)
+            QMessageBox.critical(self, "日线回测失败", err)
+            return
+        info = p.get("info") or {}
+        rows = list(info.get("rows") or [])
+        trades = [self._daily_coarse_row_to_trade(r) for r in rows]
+        try:
+            self._fill_backtest_trades_table(trades)
+        except Exception as e:
+            QMessageBox.warning(self, "日线回测", "成交明细表填充失败：%s" % e)
+            return
+        QMessageBox.information(
+            self,
+            "日线回测完成",
+            "买入成交 %d 笔，已填入下方「成交明细」表。\n"
+            "请用「导出成交明细(CSV)…」自行指定路径导出。" % len(trades),
+        )
+
     def _pick_save_to_edit(self, edit: QLineEdit, title: str, filt: str):
         path, _ = QFileDialog.getSaveFileName(self, title, edit.text() or "", filt)
         if not path:
@@ -10487,6 +10783,15 @@ class StrategyGeneratorMainWindow(QMainWindow):
         _mz1_trigger_mode = str(
             getattr(m, "trigger_mode_for_strategy", lambda *_: "ma")(sid_live, name_live)
         )
+        _mz1_high_leg_only = bool(
+            getattr(m, "is_high_leg_only_strategy", lambda *_: False)(sid_live, name_live)
+        )
+        _mz1_hl_gate = float(
+            getattr(m, "high_leg_gate_ratio_for_strategy", lambda *_: 0.957)(sid_live, name_live)
+        )
+        _mz1_gap_pct = float(
+            getattr(m, "open_gap_break_pct_for_strategy", lambda *_: 0.04)(sid_live, name_live)
+        )
         sp_disk = m.load_mz1_strategy_params()
         amount = float(sp_disk.get("buy_amount_per_stock") or 50000)
         min_order = float(sp_disk.get("min_order_amount") or 5000)
@@ -10709,6 +11014,9 @@ class StrategyGeneratorMainWindow(QMainWindow):
                 rise_percent=rise,
                 fill_mode=_mz1_fill_mode,
                 trigger_mode=_mz1_trigger_mode,
+                high_leg_only=_mz1_high_leg_only,
+                high_leg_gate_ratio=_mz1_hl_gate,
+                open_gap_break_pct=_mz1_gap_pct,
                 from_t1=from_t1,
                 daily_pools=daily_pools,
                 strategy_generation_time=_tparams["strategy_generation_time"],

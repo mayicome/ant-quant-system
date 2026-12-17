@@ -2782,15 +2782,17 @@ def simulate_fills_same_day_ohlc(
     commission: float = 0.0003,
 ) -> tuple[List[Dict[str, Any]], float, Dict[str, Dict[str, Any]], List[Dict[str, Any]]]:
     """
-    同日日线撮合（对齐单点买/卖 + scheduled_clear + best_sell 近似）：
+    同日日线撮合（对齐单点买/卖 + 突破买入 + scheduled_clear + best_sell 近似）：
     - single_buy：low <= 触发价 → 基准 min(open, 触发价)，再 +0.1% 滑点
+    - breakthrough_buy：high > 触发价（严格大于，与实盘相同）→ 基准 max(open, 触发价)，
+      再 +0.1% 滑点；全天一字（high==low）且开盘已在触发价之上（涨停排队买不到）→ 不成交
     - single_sell：high >= 触发价 → 基准 max(open, 触发价)，再 -0.1% 滑点
       同日多腿：按触发价升序（OPEN→LU→涨停清仓），再处理 1455/强清
     - best_sell：high >= trigger → 以 high 为峰值，若 low <= high*(1-drop%) 则按回落价成交
     - scheduled_clear 条件清仓（1455 破线）：close < 触发价 → 基准 close，再 -0.1%
     - scheduled_clear 强清：到持仓日 → 基准 close，再 -0.1%
     日线无买卖一，滑点按比例后四舍五入到最小价位（与 tick 的 ±1 跳不同）。
-    笼子/突破等非上述规则本路径不撮合（保留在 remaining）。
+    笼子（cage_buy/cage_sell）等非上述规则本路径不撮合（保留在 remaining）。
 
     复权双口径（ohlc 含 fill_* 时）：
     - open/high/low/close：不复权，仅用于是否触发
@@ -2802,7 +2804,7 @@ def simulate_fills_same_day_ohlc(
     remaining: List[Dict[str, Any]] = []
     day_s = fill_day.strftime("%Y-%m-%d") if fill_day else ""
 
-    buy_types = ("single_buy",)
+    buy_types = ("single_buy", "breakthrough_buy")
     sell_types = ("single_sell", "scheduled_clear", "best_sell")
 
     buys: List[Dict[str, Any]] = []
@@ -2889,14 +2891,47 @@ def simulate_fills_same_day_ohlc(
         if trig <= 0:
             remaining.append(intent)
             continue
-        if float(sig["low"]) - 1e-9 > trig:
-            remaining.append(intent)
-            continue
-        trig_fill = _map_trig_to_fill(trig, sig, fill)
-        base_px = min(float(fill["open"]), trig_fill)
-        if base_px <= 0:
-            remaining.append(intent)
-            continue
+        rt = (intent.get("rule_type") or "").strip()
+        if rt == "breakthrough_buy":
+            # 突破买入：盘中最新价 > 触发价（严格大于；与实盘
+            # is_breakthrough_buy_price_cross_tick 默认语义一致）
+            if float(sig["high"]) - 1e-9 <= trig:
+                remaining.append(intent)
+                continue
+            # 全天一字（high==low）且开盘已在触发价之上：涨停/一字排队买不到，保守不成交
+            if (
+                abs(float(sig["high"]) - float(sig["low"])) <= 1e-9
+                and float(sig["open"]) - 1e-9 > trig
+            ):
+                _skip = dict(intent)
+                _skip["_daily_skip"] = "一字板无法买入"
+                remaining.append(_skip)
+                continue
+            trig_fill = _map_trig_to_fill(trig, sig, fill)
+            base_px = max(float(fill["open"]), trig_fill)
+            if base_px <= 0:
+                remaining.append(intent)
+                continue
+            _entered_at_open = abs(base_px - float(fill["open"])) <= 1e-9
+            _trigger_info_head = (
+                f"日线突破买入: high={sig['high']:.2f}>触发价={trig:.2f} "
+                f"基准={base_px:.2f}(=max(fill_open={fill['open']:.2f},映射触发={trig_fill:.2f})) "
+                f"{'开盘已越线' if _entered_at_open else '盘中越线'}"
+            )
+        else:
+            if float(sig["low"]) - 1e-9 > trig:
+                remaining.append(intent)
+                continue
+            trig_fill = _map_trig_to_fill(trig, sig, fill)
+            base_px = min(float(fill["open"]), trig_fill)
+            if base_px <= 0:
+                remaining.append(intent)
+                continue
+            _entered_at_open = abs(base_px - float(fill["open"])) <= 1e-9
+            _trigger_info_head = (
+                f"日线单点买入: low={sig['low']:.2f}<=触发价={trig:.2f} "
+                f"基准={base_px:.2f}(=min(fill_open={fill['open']:.2f},映射触发={trig_fill:.2f}))"
+            )
         fill_px = _apply_ohlc_pct_slippage(code_6, "buy", base_px)
         if fill_px <= 0:
             remaining.append(intent)
@@ -2910,8 +2945,7 @@ def simulate_fills_same_day_ohlc(
         apply_buy_fill_t1(new_positions, code_6, volume, fill_px)
         intent_stock_name = (intent.get("stock_name") or "").strip()
         trigger_info = (
-            f"日线单点买入: low={sig['low']:.2f}<=触发价={trig:.2f} "
-            f"基准={base_px:.2f}(=min(fill_open={fill['open']:.2f},映射触发={trig_fill:.2f})) "
+            f"{_trigger_info_head} "
             f"成交={fill_px:.2f}(+{_OHLC_SLIPPAGE_PCT * 100:.1f}%)"
         )
         trades.append({
@@ -2921,7 +2955,7 @@ def simulate_fills_same_day_ohlc(
             "volume": volume,
             "amount": amount,
             "commission": fee,
-            "rule_type": "single_buy",
+            "rule_type": rt or "single_buy",
             "position_after": int(new_positions[code_6]["volume"]),
             "date": day_s,
             # 开盘已在线下→按开盘；盘中触线→记 10:00（日线无精确时点；用滑点前基准判断）

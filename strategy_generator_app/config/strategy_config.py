@@ -122,6 +122,11 @@ OPTIONAL_STRATEGY_PARAM_KEYS = (
     "selection_date_by_code",
     "_filled_legs",
     "ex_div_lookback",
+    # 突破买入策略（strategy_6c921e14）的可选覆盖键：默认不写入 strategy_params，
+    # 唯一口径是代码里 USE_HIGH_AS_TRIGGER / USE_BODY_HIGH_AS_TRIGGER 两个常量。
+    # 登记仅为手工写 JSON 或命令行 --modes 覆盖时不被 filter_strategy_params 静默丢弃。
+    "use_high_as_trigger",
+    "use_body_high_as_trigger",
     # 盘中买入冲高卖出三档涨幅（相对昨收）
     "surge_gain_4",
     "surge_gain_6",
