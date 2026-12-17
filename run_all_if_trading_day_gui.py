@@ -721,6 +721,23 @@ class PostMarketWindow(QMainWindow):
         except Exception as e:
             self._append_log(f"终局通知失败: {e}")
 
+        # 涨停 tick 窗口采集（N=10 幂等补缺）：位置在所有批次任务完成、终局通知发出之后。
+        # 仅全量机、仅定时模式，与终局通知同一时点；成败不影响通知与主流程。
+        if not self.live_only:
+            try:
+                from utils.post_market_pipeline import _run_plain, project_root
+
+                d8 = self.asof.strftime("%Y-%m-%d")
+                self._append_log("[涨停tick采集] 开始（全量机，终局通知后）…")
+                tick_rc = _run_plain(
+                    project_root(),
+                    "tools/collect_limit_up_tick_window.py",
+                    ("--date", d8),
+                )
+                self._append_log(f"[涨停tick采集] 完成 exit={tick_rc}")
+            except Exception as e:
+                self._append_log(f"[涨停tick采集] 异常: {e}")
+
     def _ordered_ids(self, wanted: Set[str]) -> List[str]:
         return [s.id for s in self.steps if s.id in wanted and s.id in self.row_by_id]
 

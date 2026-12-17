@@ -676,6 +676,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         live_only=live_only,
     )
 
+    # 8) 涨停 tick 窗口采集（N=10，幂等补缺）
+    #    放在所有任务完成、终局通知发出之后；仅全量机跑，实盘机跳过。
+    #    成败不进终局摘要、不改退出码（附加研究任务，不阻断主流程）。
+    if not live_only:
+        try:
+            tick_rc = _run_job(
+                script_dir,
+                "tools/collect_limit_up_tick_window.py",
+                ("--date", today_str),
+            )
+            print(f"[涨停tick采集] 完成 exit={tick_rc}")
+        except Exception as e:
+            print(f"[涨停tick采集] 异常: {e}")
+
     if failed:
         print(f"[完成] 盘后批跑结束（{mode_s}），存在失败项 {len(failed)} 个。")
         return 1
