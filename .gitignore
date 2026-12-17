@@ -131,3 +131,8 @@ tools/verify_*
 .workbuddy/
 *.old
 *.orig
+
+# ===== 本地运行产物（不进仓库）=====
+# 表格素材 / 回测 demo 输出，按日期生成，各机本地产生
+.sheet-materials/
+out/
